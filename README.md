@@ -69,8 +69,10 @@ writes a table of its own maps it in `refresh_transforms` and calls
 v3 splits the users' settings out of the tables the gateway writes. In the
 app:
 
-1. **Data template.** Take the seven tables from
-   [collector_core/data-template.yml](collector_core/data-template.yml):
+1. **Data template.** Take the seven v3 tables from
+   [collector_core/data-template.yml](collector_core/data-template.yml) (its
+   first block; the tables of the asset model below them are the contract of
+   4.0, which this version does not use):
    - add `gateway_registry` (identity `maintainLatestFlagFor:
      [gateway_id]`), which replaces v2's `gateways`. IronFlock refuses to
      change the entity key of an existing table, and v2's `gateways` is keyed

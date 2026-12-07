@@ -70,16 +70,41 @@ writes them. No table is removed.
 
 | Table | Owner | Key | Holds |
 | --- | --- | --- | --- |
-| `asset_types` | Frontend | asset_type_id | name, parent_type_id, description, preset name and version |
-| `asset_type_datapoints` | Frontend | asset_type_id, datapoint_id | name, unit, data_type, scale, semantic, values, description, demo_value, demo_variance, address, protocol |
-| `connections` | Frontend | connection_id | name, gateway_id, protocol, endpoint, security, polling, configured_by |
-| `asset_instances` | Frontend | asset_id | name, asset_type_id, parent_asset_id (optional), connection_id (optional), address_params, description, configured_by |
-| `asset_datapoints` | Frontend | asset_id, datapoint_id | what this machine says about a datapoint: the columns of `asset_type_datapoints`, plus enabled, change_detection, configured_by |
-| `resolved_datapoints` | Backend | asset_id, datapoint_id | the resolved list: every column of the type datapoint after inheritance, address parameters and deviations, plus source |
-| `asset_status` | Backend | asset_id | status, detail |
+| `asset_types` | Frontend | asset_type_id | name, parent_type_id, description, preset, preset_version, configured_by, deleted |
+| `asset_type_datapoints` | Frontend | asset_type_id, datapoint_id | name, unit, data_type, scale, semantic, values, description, demo_value, demo_variance, address, protocol, configured_by, deleted |
+| `connections` | Frontend | connection_id | name, gateway_id, collect_interval, enabled, demo_mode, configured_by, deleted; each app adds its driver, endpoint and security columns |
+| `asset_instances` | Frontend | asset_id | name, asset_type_id (optional), parent_asset_id (optional), connection_id (optional), address_params, description, enabled, configured_by, deleted |
+| `asset_datapoints` | Frontend | asset_id, datapoint_id | what this machine says about a datapoint: the columns of `asset_type_datapoints`, plus change_detection |
+| `resolved_datapoints` | Backend | asset_id, datapoint_id | the resolved list: every datapoint column after inheritance, address parameters and deviations, plus change_detection, source, gateway_id, connection_id, deleted |
+| `asset_status` | Backend | asset_id | asset_name, gateway_id, connection_id, status, detail, resolve_detail, deleted |
 | `measurements` | Backend | append-only | as today, plus asset_id; gateway_id and asset_name stay |
 
 `gateway_registry` and `gateway_settings` stay as they are.
+
+The tables are written out, column by column, in
+`collector_core/data-template.yml` (the contract for every collector, WP-0.2)
+and in the Industrial Collector's `.ironflock/data-template.yml` and
+`design/entities.md`, which define the model. Details settled while writing
+them are C1 to C9 in `plc_collector/ASSET_MODEL_DECISIONS.md`, confirmed by
+Marko on 2026-12-07:
+
+- **Connection or asset.** `collect_interval` and `demo_mode` are on the
+  connection, `enabled` on both; an asset is collected when both run.
+- **No gateway on the asset.** An asset refers only to its connection. The
+  tables the gateway writes carry `gateway_id` and `connection_id` as facts of
+  the moment the row was written.
+- **No switch per datapoint.** A connection and an asset can be paused; a
+  single datapoint cannot. Today's `datapoint_settings.enabled` has no
+  successor. The migration carries over a datapoint that is switched off
+  like any other, so it is collected from then on.
+- **The resolver reports in `asset_status.resolve_detail`**; `status` and
+  `detail` stay about reaching the device.
+- **No protocol column in the core.** The column that picks a driver is the
+  app's own (`driver` in the Industrial Collector).
+- **Retention.** Tables users write never age out; `resolved_datapoints` and
+  `asset_status` drop rows after 3 months and the gateway rewrites the latest
+  rows it owns, as today.
+- **`measurements.data` is unchanged**, including its key `units`.
 
 - **The resolved list is output only.** No user and no app edits
   `resolved_datapoints`. A change goes into the type or the machine's own
@@ -88,8 +113,7 @@ writes them. No table is removed.
   `asset_datapoints` the instance as configured, `resolved_datapoints` the
   instance resolved. `asset_datapoints` replaces `datapoint_settings`: an
   empty column means "as the type says"; for an asset without a type the rows
-  are its whole list; `enabled: false` switches a type's datapoint off on one
-  machine.
+  are its whole list. A single datapoint cannot be switched off (C3).
 - **Datapoint keys (D3).** The core defines and merges `datapoint_id`, `name`,
   `unit`, `data_type`, `scale`, `semantic`, `values`, `description`,
   `demo_value`, `demo_variance` and `address`. `address` is text whose meaning

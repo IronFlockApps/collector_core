@@ -30,6 +30,10 @@ The canonical core contract ships as
 Every app's own `.ironflock/data-template.yml` must provide these tables with
 the core columns and may extend them with protocol-specific columns.
 
+The file also holds the tables of the asset model, the contract of 4.0, which
+this version's code does not use. They are described under
+[Data model of 4.0](#data-model-of-40-the-asset-model).
+
 Every table has exactly one writer. The gateway writes what it is and what it
 measures; the board (and the AI assistant, through config_core) writes what
 users decide. `gateway_id` is the gateway's `DEVICE_KEY` in every table.
@@ -220,6 +224,75 @@ the transforms mapped to that table (see
 - Protocol events/conditions (OPC UA events, BACnet alarms, MTConnect
   Condition) are modeled as string-valued datapoints; a dedicated events
   table is a possible later extension.
+
+## Data model of 4.0: the asset model
+
+The contract of collector_core 4.0, written down before the code
+(`ASSET_MODEL_PLAN.md`; this version implements the seven tables above). The
+Industrial Collector (plc_collector) owns the model: its `design/entities.md`
+defines it, and the second block of
+[`collector_core/data-template.yml`](collector_core/data-template.yml) is its
+contract for every collector app.
+
+IronFlock fixes a table's entity key with the first release that contains the
+table, so the model has tables of its own. `assets`, `datapoints`,
+`datapoint_settings` and `assetstatus` stay in every app's template unchanged
+when the app moves to 4.0; nothing writes them then.
+
+The chain is gateway, connection, asset, datapoint. A connection is what a
+gateway dials and serves one or more assets; an asset is a machine or one of
+its parts; an asset type says what a kind of machine has.
+
+| Table | Writer | Identity (latest-flag) | Core columns |
+|---|---|---|---|
+| `asset_types` | the board and the AI assistant | asset_type_id | tsp, asset_type_id, name, parent_type_id, description, preset, preset_version, configured_by, deleted |
+| `asset_type_datapoints` | the board and the AI assistant | asset_type_id, datapoint_id | tsp, asset_type_id, datapoint_id, the datapoint columns, configured_by, deleted |
+| `connections` | the board and the AI assistant; the gateway once per row it creates | connection_id | tsp, connection_id, name, gateway_id, collect_interval, enabled, demo_mode, configured_by, deleted |
+| `asset_instances` | the board and the AI assistant; the gateway once per row it creates | asset_id | tsp, asset_id, name, asset_type_id, parent_asset_id, connection_id, address_params (json), description, enabled, configured_by, deleted |
+| `asset_datapoints` | the board and the AI assistant; the gateway once, with an asset it migrates | asset_id, datapoint_id | tsp, asset_id, datapoint_id, the datapoint columns, change_detection, configured_by, deleted |
+| `resolved_datapoints` | the gateway of the asset's connection | asset_id, datapoint_id | tsp, asset_id, datapoint_id, gateway_id, connection_id, the datapoint columns, change_detection, source, deleted |
+| `asset_status` | the gateway of the asset's connection | asset_id | tsp, asset_id, asset_name, gateway_id, connection_id, status, detail, resolve_detail, deleted |
+| `measurements` | the gateway | — (append-only) | as above, plus asset_id |
+
+The datapoint columns are the same on all three levels: name, unit,
+data_type, scale, semantic, values (json), description, demo_value,
+demo_variance, address, protocol (json). Apps add their driver, endpoint and
+security columns to `connections` and nothing to the datapoint tables: what a
+protocol needs per datapoint beyond `address` goes into `protocol`.
+
+- **Ids.** Asset types, connections and assets have generated ids (UUIDs); a
+  name is a label that can change. A `datapoint_id` is a short readable id
+  that never changes, and readings are stored under it.
+- **Three levels.** `asset_type_datapoints` is the class, `asset_datapoints`
+  the instance as configured, `resolved_datapoints` the instance resolved. An
+  empty column means "as the parent type says" on the first level and "as the
+  type says" on the second.
+- **Resolving.** The gateway of an asset's connection merges the type chain
+  from the root down, then what the adapter discovered, then the asset's own
+  rows: column by column, `values` and `protocol` key by key. It then fills
+  the `{name}` placeholders in `address` and in the text values of `protocol`
+  from the asset's `address_params`, and writes the result with `source`
+  (`type`, `discovered` or `asset`).
+- **No switch per datapoint.** A connection and an asset can be paused
+  (`enabled`); a single datapoint cannot. v3's `datapoint_settings.enabled`
+  has no successor.
+- **Reporting.** When a change cannot be applied, the previous list stays in
+  use and `asset_status.resolve_detail` says why. `status` and `detail` stay
+  about reaching the device.
+- **Who a gateway serves.** A gateway follows the connections that name it in
+  `gateway_id` and the assets on those connections. An asset has no
+  `gateway_id` of its own; an asset without a connection belongs to no
+  gateway and has no resolved list and no state.
+- **Rows a gateway writes into the users' tables.** Only when it creates a
+  connection, an asset or a migrated asset's datapoint rows: from the old
+  tables at its first start on 4.0 (`configured_by: migration`) or for a
+  device it found (`configured_by: discovery`). It never changes such a row
+  afterwards.
+- **Readings.** A `measurements` row carries `asset_id` and still `asset_name`
+  and `gateway_id`; `data` keeps its shape, including the key `units`.
+- **Retention.** The tables users write have no `dropAfter`.
+  `resolved_datapoints` and `asset_status` drop rows after 3 months, and the
+  gateway rewrites the latest rows it owns before they age out.
 
 ## The protocol seam
 

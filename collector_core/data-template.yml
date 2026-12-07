@@ -1,14 +1,31 @@
 # yaml-language-server: $schema=https://ironflock.com/schemas/data-template/v1.yml
 #
-# CANONICAL CORE TABLE CONTRACT for IronFlock collector apps (collector_core v3)
-# ------------------------------------------------------------------------------
+# CANONICAL CORE TABLE CONTRACT for IronFlock collector apps
+# ----------------------------------------------------------
 # This file is NOT imported at runtime. It documents the data structure that
 # every collector app built on collector_core must provide in its own
-# .ironflock/data-template.yml: the seven tables below with exactly these core
-# columns. Apps EXTEND the tables with protocol-specific columns (connection
-# parameters on `assets`, address/decode metadata on `datapoints`, their own
-# settings on `gateway_settings`) but must not remove or repurpose the core
-# columns.
+# .ironflock/data-template.yml, with exactly these core columns. Apps EXTEND
+# the tables with protocol-specific columns but must not remove or repurpose
+# the core columns.
+#
+# It holds two generations of tables:
+#
+# 1. collector_core v3, which this version of the code implements: the seven
+#    tables gateway_registry, gateway_settings, assets, datapoints,
+#    datapoint_settings, measurements and assetstatus. Apps add connection
+#    parameters to `assets`, address/decode metadata to `datapoints` and their
+#    own settings to `gateway_settings`.
+# 2. The asset model, the contract of collector_core 4.0 (ASSET_MODEL_PLAN.md):
+#    asset_types, asset_type_datapoints, connections, asset_instances,
+#    asset_datapoints, resolved_datapoints and asset_status, plus `asset_id` on
+#    measurements. The Industrial Collector (plc_collector) owns this model;
+#    its design/entities.md defines it and this file follows it. The code of
+#    this version neither reads nor writes these tables.
+#
+# IronFlock fixes a table's entity key with the first release that contains the
+# table. So the asset model has tables of its own, and `assets`, `datapoints`,
+# `datapoint_settings` and `assetstatus` stay in every app's template unchanged
+# when the app moves to 4.0: nothing writes them then, and no table is removed.
 #
 # Conventions:
 # - Every table has exactly one writer, named in its description. The gateway
@@ -279,6 +296,15 @@ data:
           name: Gateway ID
           description: The gateway that collects the asset; joins on gateway_id in the gateway_registry table.
           dataType: numeric
+        # Asset model (4.0). Rows keep asset_name and gateway_id as well, so
+        # that readings from before and after an app's move to 4.0 are found
+        # by the same filter and Data Relay mappings keep working.
+        - id: asset_id
+          name: Asset ID
+          description: >-
+            The asset the readings belong to (asset_instances.asset_id). Empty on rows written before the asset
+            model; such rows are found by gateway_id and asset_name, which every row keeps.
+          dataType: string
         - id: data
           name: Data
           description: 'Collected readings as JSON: {datapoint_id: {name, units, value, ...extras}}'
@@ -316,4 +342,565 @@ data:
         - id: deleted
           name: Deleted Flag
           description: True once the asset is deleted; written by the gateway.
+          dataType: boolean
+
+    # ------------------------------------------------------------------
+    # THE ASSET MODEL: contract of collector_core 4.0, not used by this
+    # version's code. Three levels with one shape of datapoint row:
+    #   class                    asset_types, asset_type_datapoints
+    #   instance, as configured  connections, asset_instances, asset_datapoints
+    #   instance, resolved       resolved_datapoints
+    # and the state: asset_status. The board and the AI assistant write the
+    # first two levels, the gateway the third and the state.
+    #
+    # Ids are generated (UUIDs) for asset types, connections and assets; a
+    # name is a label. A datapoint_id is a short readable id that never
+    # changes. configured_by is board | agent | migration | discovery.
+    # ------------------------------------------------------------------
+
+    # Class level. An asset type says what a kind of machine has. Types form the "is a kind of" tree
+    # through parent_type_id; a type holds only what it adds or changes against its parent. No dropAfter
+    # on the tables users write: nothing rewrites an unchanged row.
+    - tablename: asset_types
+      description: >-
+        The asset types - what a kind of machine has - keyed by asset_type_id. A type with a parent holds only what
+        it adds or changes against the parent. Written by the board's type forms (configured_by board) and the AI
+        assistant (configured_by agent). Gateways follow the table and never write it.
+      chunkTimeInterval: 1 month
+      maintainLatestFlagFor: [asset_type_id]
+      columns:
+        - id: tsp
+          name: Timestamp
+          description: Timestamp of data entry
+          dataType: timestamp
+        - id: asset_type_id
+          name: Asset Type ID
+          description: Generated id (UUID) of the type; the types of a preset have fixed ids. It never changes; the name is a label.
+          dataType: string
+        - id: name
+          name: Name
+          description: >-
+            Label of the type, shown on the board. It can change.
+          dataType: string
+        - id: parent_type_id
+          name: Parent Type ID
+          description: The asset type this one is a kind of (asset_types.asset_type_id); empty for a type without a parent.
+          dataType: string
+        - id: description
+          name: Description
+          description: Free text about the type.
+          dataType: string
+        - id: preset
+          name: Preset
+          description: >-
+            Name of the preset the type came with; empty for a type users made. Preset types are not edited; users
+            derive their own types from them.
+          dataType: string
+        - id: preset_version
+          name: Preset Version
+          description: Version of that preset; empty for a type users made.
+          dataType: string
+        - id: configured_by
+          name: Configured By
+          description: >-
+            Who wrote the row - "board" for the board's forms, "agent" for the AI assistant.
+          dataType: string
+        - id: deleted
+          name: Deleted Flag
+          description: True deletes the type. Missing/null means live.
+          dataType: boolean
+
+    - tablename: asset_type_datapoints
+      description: >-
+        The datapoints of each asset type, keyed by (asset_type_id, datapoint_id): the datapoints a type adds, and
+        for a datapoint of its parent only the columns it changes (an empty column means as the parent says).
+        Written by the board's type forms (configured_by board) and the AI assistant (configured_by agent). Gateways
+        follow the table and never write it.
+      chunkTimeInterval: 1 month
+      maintainLatestFlagFor: [asset_type_id, datapoint_id]
+      columns:
+        - id: tsp
+          name: Timestamp
+          description: Timestamp of data entry
+          dataType: timestamp
+        - id: asset_type_id
+          name: Asset Type ID
+          description: The type the row belongs to (asset_types.asset_type_id).
+          dataType: string
+        - id: datapoint_id
+          name: Datapoint ID
+          description: >-
+            Short readable id of the datapoint (glue_temp), made from its name when it is created, unique within the
+            type chain and never changed. The same on every asset of the type; readings are stored under it.
+          dataType: string
+        - id: name
+          name: Name
+          description: >-
+            Label of the datapoint, shown on the board and stored with every reading. It can change; the
+            datapoint_id cannot.
+          dataType: string
+        - id: unit
+          name: Unit
+          description: >-
+            Engineering unit of the value, free text (bar, degC, pcs).
+          dataType: string
+        - id: data_type
+          name: Data Type
+          description: >-
+            How the raw value is decoded (REAL, UINT16, BOOL); the protocol defines the names.
+          dataType: string
+        - id: scale
+          name: Scale
+          description: Multiplier applied to the raw value to get engineering units. Empty means 1.
+          dataType: numeric
+        - id: semantic
+          name: Semantic
+          description: >-
+            Normalized meaning of the value (pressure.discharge, runtime.hours), for analytics across machines.
+          dataType: string
+        - id: values
+          name: Value Meanings
+          description: >-
+            For a coded datapoint, what each value means: a JSON object from value to text, {"0": "stopped", "1":
+            "running"}. Merged per value along the type chain.
+          dataType: json
+        - id: description
+          name: Description
+          description: Free text about the datapoint.
+          dataType: string
+        - id: demo_value
+          name: Demo Value
+          description: >-
+            Demo mode: the value the datapoint sits at, in engineering units (already scaled), or a boolean for a
+            state that rests there. Empty means the 0-100 range.
+          dataType: string
+        - id: demo_variance
+          name: Demo Variance
+          description: >-
+            Demo mode: how far a reading wanders from demo_value (plus/minus, same units); 0 pins it. For a boolean
+            demo_value the chance per sample (0-1) of leaving that state. Empty means plus/minus 10% of demo_value.
+          dataType: numeric
+        - id: address
+          name: Address
+          description: >-
+            Where the value is read, in the protocol's own syntax (DB10.DBD0, holding:3001, an OPC UA NodeId). May
+            contain address parameters as {name}, which the gateway fills from each asset's address_params; {{ and
+            }} are literal braces.
+          dataType: string
+        - id: protocol
+          name: Protocol Keys
+          description: >-
+            Further keys the protocol needs for this datapoint, as a JSON object (the app defines them, for example
+            a Modbus register's word_order). Merged per key along the type chain. Text values may contain {name}
+            address parameters.
+          dataType: json
+        - id: configured_by
+          name: Configured By
+          description: >-
+            Who wrote the row - "board" for the board's forms, "agent" for the AI assistant.
+          dataType: string
+        - id: deleted
+          name: Deleted Flag
+          description: >-
+            True removes the row: the datapoint when this type added it, the changes when it belongs to a parent.
+            Missing/null means live.
+          dataType: boolean
+
+    # Instance level, as configured. The chain is gateway, connection, asset, datapoint: a connection is
+    # what a gateway dials, an asset is a machine or part behind it. Apps add their endpoint and
+    # security columns (driver, host, port, endpoint_url, ...) to connections.
+    - tablename: connections
+      description: >-
+        The connections - one controller, device, bus or server a gateway reaches - keyed by connection_id. A
+        connection serves one or more assets. Written by the board's connection forms (configured_by board) and the
+        AI assistant (configured_by agent). A gateway writes a row only when it creates the connection: from an old
+        assets row at its first start on this version (configured_by migration), or for a device it found
+        (configured_by discovery); it never changes a row afterwards. The gateway named in gateway_id follows its
+        rows.
+      chunkTimeInterval: 1 month
+      maintainLatestFlagFor: [connection_id]
+      columns:
+        - id: tsp
+          name: Timestamp
+          description: Timestamp of data entry
+          dataType: timestamp
+        - id: connection_id
+          name: Connection ID
+          description: Generated id (UUID) of the connection. It never changes; the name is a label.
+          dataType: string
+        - id: name
+          name: Name
+          description: >-
+            Label of the connection, shown on the board. It can change.
+          dataType: string
+        - id: gateway_id
+          name: Gateway ID
+          description: >-
+            The gateway that opens the connection (gateway_registry.gateway_id, its device key). Writing another
+            gateway here moves the connection and its assets to that gateway.
+          dataType: numeric
+        - id: collect_interval
+          name: Collect Interval
+          description: >-
+            Seconds between collected batches of the connection's assets - poll period for polled protocols, publish
+            window for subscription and streaming protocols.
+          dataType: numeric
+        - id: enabled
+          name: Enabled
+          description: Pause/run switch for the connection and every asset on it. Only an explicit false pauses; missing/null means running.
+          dataType: boolean
+        - id: demo_mode
+          name: Demo Mode
+          description: >-
+            If true, the gateway does not open the connection and its assets produce demo values from their
+            datapoints' demo_value and demo_variance.
+          dataType: boolean
+        - id: configured_by
+          name: Configured By
+          description: >-
+            Who wrote the row - "board" for the board's forms, "agent" for the AI assistant, "migration" for a row a
+            gateway wrote from the old assets table at its first start on this version, "discovery" for a row a
+            gateway wrote for a device it found.
+          dataType: string
+        - id: deleted
+          name: Deleted Flag
+          description: True deletes the connection; its gateway closes it and sets its assets offline. Missing/null means live.
+          dataType: boolean
+
+    - tablename: asset_instances
+      description: >-
+        The assets - the machines and their parts - keyed by asset_id. An asset is of an asset type or of none, sits
+        on a connection or on none (a machine that only groups its parts), and may be part of another asset. Written
+        by the board's asset forms (configured_by board) and the AI assistant (configured_by agent). A gateway
+        writes a row only when it creates the asset (configured_by migration or discovery) and never changes it
+        afterwards. The gateway of the asset's connection follows the row.
+      chunkTimeInterval: 1 month
+      maintainLatestFlagFor: [asset_id]
+      columns:
+        - id: tsp
+          name: Timestamp
+          description: Timestamp of data entry
+          dataType: timestamp
+        - id: asset_id
+          name: Asset ID
+          description: Generated id (UUID) of the asset. It never changes; other apps refer to the asset by it.
+          dataType: string
+        - id: name
+          name: Name
+          description: >-
+            Label of the asset, shown on the board and stored with every reading as asset_name. It can change.
+            Unique among the project's live assets, which the forms and the assistant check.
+          dataType: string
+        - id: asset_type_id
+          name: Asset Type ID
+          description: >-
+            The asset's type (asset_types.asset_type_id). Empty for an asset without a type, whose datapoints are
+            its own rows in asset_datapoints or what the gateway discovers.
+          dataType: string
+        - id: parent_asset_id
+          name: Parent Asset ID
+          description: >-
+            The asset this one is part of; empty for a machine of its own. It may be an asset of another collector
+            app. Never the asset itself or one of its parts.
+          dataType: string
+        - id: connection_id
+          name: Connection ID
+          description: >-
+            The connection the asset is read through (connections.connection_id), and through it its gateway. Empty
+            for an asset that only groups its parts.
+          dataType: string
+        - id: address_params
+          name: Address Parameters
+          description: >-
+            The asset's values for the {name} placeholders in its datapoints' addresses, a JSON object of text and
+            number values, {"db": 11}. Names are lower-case letters, digits and underscores.
+          dataType: json
+        - id: description
+          name: Description
+          description: Free text about the asset.
+          dataType: string
+        - id: enabled
+          name: Enabled
+          description: >-
+            Pause/run switch for this asset. Only an explicit false pauses; missing/null means running. The asset is
+            collected when it and its connection run.
+          dataType: boolean
+        - id: configured_by
+          name: Configured By
+          description: >-
+            Who wrote the row - "board" for the board's forms, "agent" for the AI assistant, "migration" for a row a
+            gateway wrote from the old assets table at its first start on this version, "discovery" for a row a
+            gateway wrote for a device it found.
+          dataType: string
+        - id: deleted
+          name: Deleted Flag
+          description: >-
+            True deletes the asset; its gateway stops collecting it and marks its resolved datapoints and status
+            deleted. Its readings stay. Missing/null means live.
+          dataType: boolean
+
+    - tablename: asset_datapoints
+      description: >-
+        What one asset says about a datapoint, keyed by (asset_id, datapoint_id): store-on-change, the columns in
+        which it deviates from its type (an empty column means as the type says), and whole rows for datapoints the
+        type does not have. For an asset without a type the rows are its whole list. Written by the board's
+        datapoint forms (configured_by board) and the AI assistant (configured_by agent). A gateway writes rows only
+        together with an asset it creates from the old tables (configured_by migration).
+      chunkTimeInterval: 1 month
+      maintainLatestFlagFor: [asset_id, datapoint_id]
+      columns:
+        - id: tsp
+          name: Timestamp
+          description: Timestamp of data entry
+          dataType: timestamp
+        - id: asset_id
+          name: Asset ID
+          description: The asset the row belongs to (asset_instances.asset_id).
+          dataType: string
+        - id: datapoint_id
+          name: Datapoint ID
+          description: >-
+            The datapoint: the id of a datapoint of the asset's type or of one the gateway discovered, or a new
+            short readable id for a datapoint only this asset has. Never changed.
+          dataType: string
+        - id: name
+          name: Name
+          description: >-
+            Label of the datapoint, shown on the board and stored with every reading. It can change; the
+            datapoint_id cannot.
+          dataType: string
+        - id: unit
+          name: Unit
+          description: >-
+            Engineering unit of the value, free text (bar, degC, pcs).
+          dataType: string
+        - id: data_type
+          name: Data Type
+          description: >-
+            How the raw value is decoded (REAL, UINT16, BOOL); the protocol defines the names.
+          dataType: string
+        - id: scale
+          name: Scale
+          description: Multiplier applied to the raw value to get engineering units. Empty means 1.
+          dataType: numeric
+        - id: semantic
+          name: Semantic
+          description: >-
+            Normalized meaning of the value (pressure.discharge, runtime.hours), for analytics across machines.
+          dataType: string
+        - id: values
+          name: Value Meanings
+          description: >-
+            This asset's own value meanings, a JSON object from value to text; merged per value over the type's.
+          dataType: json
+        - id: description
+          name: Description
+          description: Free text about the datapoint.
+          dataType: string
+        - id: demo_value
+          name: Demo Value
+          description: >-
+            Demo mode: the value the datapoint sits at, in engineering units (already scaled), or a boolean for a
+            state that rests there. Empty means the 0-100 range.
+          dataType: string
+        - id: demo_variance
+          name: Demo Variance
+          description: >-
+            Demo mode: how far a reading wanders from demo_value (plus/minus, same units); 0 pins it. For a boolean
+            demo_value the chance per sample (0-1) of leaving that state. Empty means plus/minus 10% of demo_value.
+          dataType: numeric
+        - id: address
+          name: Address
+          description: >-
+            Where the value is read on this asset, in the protocol's own syntax; replaces the type's address. May
+            contain address parameters as {name}, filled from the asset's address_params.
+          dataType: string
+        - id: protocol
+          name: Protocol Keys
+          description: >-
+            This asset's own protocol keys for the datapoint, as a JSON object (the app defines them, for example a
+            Modbus register's word_order); merged per key over the type's. Text values may contain {name} address
+            parameters.
+          dataType: json
+        - id: change_detection
+          name: Change Detection
+          description: >-
+            If true, the datapoint is written only when its value differs from the last written value
+            (store-on-change). Missing/null/false stores every reading.
+          dataType: boolean
+        - id: configured_by
+          name: Configured By
+          description: >-
+            Who wrote the row - "board" for the board's forms, "agent" for the AI assistant, "migration" for a row a
+            gateway wrote from the old tables at its first start on this version.
+          dataType: string
+        - id: deleted
+          name: Deleted Flag
+          description: >-
+            True removes the row: the asset's deviations from its type, or the datapoint when only this asset has
+            it. A datapoint of the asset's type cannot be removed from one asset. Missing/null means live.
+          dataType: boolean
+
+    # Instance level, resolved, and the state. Written by the gateway of the asset's connection only. The
+    # gateway rewrites the latest rows it owns before they age out.
+    - tablename: resolved_datapoints
+      description: >-
+        The complete, concrete datapoint list of every asset, keyed by (asset_id, datapoint_id): the type chain,
+        what the gateway discovered and the asset's own rows merged, with address parameters filled in. Written only
+        by the gateway of the asset's connection, again whenever a type, the asset or one of its rows changes.
+        Output only: a change goes into the type or the asset's own rows. Boards and other apps read everything
+        about a datapoint here and never resolve types themselves.
+      chunkTimeInterval: 1 day
+      dropAfter: 3 months
+      maintainLatestFlagFor: [asset_id, datapoint_id]
+      columns:
+        - id: tsp
+          name: Timestamp
+          description: Timestamp of data entry
+          dataType: timestamp
+        - id: asset_id
+          name: Asset ID
+          description: The asset the datapoint belongs to (asset_instances.asset_id).
+          dataType: string
+        - id: datapoint_id
+          name: Datapoint ID
+          description: >-
+            The datapoint's id within the asset; the key of its value in measurements.data.
+          dataType: string
+        - id: gateway_id
+          name: Gateway ID
+          description: >-
+            The gateway that resolved the row, the one that collects the asset (gateway_registry.gateway_id).
+          dataType: numeric
+        - id: connection_id
+          name: Connection ID
+          description: The connection the datapoint is read through (connections.connection_id) when the row was written.
+          dataType: string
+        - id: name
+          name: Name
+          description: >-
+            Label of the datapoint, shown on the board and stored with every reading. It can change; the
+            datapoint_id cannot.
+          dataType: string
+        - id: unit
+          name: Unit
+          description: >-
+            Engineering unit of the value, free text (bar, degC, pcs).
+          dataType: string
+        - id: data_type
+          name: Data Type
+          description: >-
+            How the raw value is decoded (REAL, UINT16, BOOL); the protocol defines the names.
+          dataType: string
+        - id: scale
+          name: Scale
+          description: Multiplier applied to the raw value to get engineering units. Empty means 1.
+          dataType: numeric
+        - id: semantic
+          name: Semantic
+          description: >-
+            Normalized meaning of the value (pressure.discharge, runtime.hours), for analytics across machines.
+          dataType: string
+        - id: values
+          name: Value Meanings
+          description: >-
+            For a coded datapoint, what each value means on this asset: a JSON object from value to text, {"0":
+            "stopped", "1": "running"}.
+          dataType: json
+        - id: description
+          name: Description
+          description: Free text about the datapoint.
+          dataType: string
+        - id: demo_value
+          name: Demo Value
+          description: >-
+            Demo mode: the value the datapoint sits at, in engineering units (already scaled), or a boolean for a
+            state that rests there. Empty means the 0-100 range.
+          dataType: string
+        - id: demo_variance
+          name: Demo Variance
+          description: >-
+            Demo mode: how far a reading wanders from demo_value (plus/minus, same units); 0 pins it. For a boolean
+            demo_value the chance per sample (0-1) of leaving that state. Empty means plus/minus 10% of demo_value.
+          dataType: numeric
+        - id: address
+          name: Address
+          description: >-
+            Where the gateway reads the value, in the protocol's own syntax, with the asset's address parameters
+            filled in.
+          dataType: string
+        - id: protocol
+          name: Protocol Keys
+          description: >-
+            The protocol's further keys for this datapoint, as a JSON object (the app defines them, for example a
+            Modbus register's word_order), merged and with the asset's address parameters filled in.
+          dataType: json
+        - id: change_detection
+          name: Change Detection
+          description: >-
+            True when the datapoint is stored only on change, as the asset's own row says.
+          dataType: boolean
+        - id: source
+          name: Source
+          description: >-
+            Where the datapoint comes from - "type" (the asset's type chain), "discovered" (found by the gateway on
+            the device) or "asset" (only the asset's own row defines it).
+          dataType: string
+        - id: deleted
+          name: Deleted Flag
+          description: >-
+            True when the datapoint left the asset's list or its asset was deleted; written by the gateway.
+          dataType: boolean
+
+    - tablename: asset_status
+      description: >-
+        Each asset's collection state (online, offline, paused), keyed by asset_id. Written by the gateway of the
+        asset's connection, on every transition, so the table is also the availability log. An asset without a
+        connection has no row.
+      chunkTimeInterval: 1 week
+      dropAfter: 3 months
+      maintainLatestFlagFor: [asset_id]
+      columns:
+        - id: tsp
+          name: Timestamp
+          description: Timestamp of data entry
+          dataType: timestamp
+        - id: asset_id
+          name: Asset ID
+          description: The asset (asset_instances.asset_id).
+          dataType: string
+        - id: asset_name
+          name: Asset Name
+          description: >-
+            The asset's name when the row was written; the gateway writes a row again when the name changes.
+          dataType: string
+        - id: gateway_id
+          name: Gateway ID
+          description: >-
+            The gateway that collects the asset (gateway_registry.gateway_id, its device key).
+          dataType: numeric
+        - id: connection_id
+          name: Connection ID
+          description: The connection the asset is read through (connections.connection_id) when the row was written.
+          dataType: string
+        - id: status
+          name: Status
+          description: >-
+            online | offline | paused. When a connection drops, the gateway sets every asset on it offline.
+          dataType: string
+        - id: detail
+          name: Detail
+          description: >-
+            Error text for offline transitions, empty otherwise.
+          dataType: string
+        - id: resolve_detail
+          name: Resolve Detail
+          description: >-
+            What the gateway has to say about the asset's datapoint list - why its last change could not be applied
+            (a missing address parameter, an unknown type; the previous list stays in use), or that a discovered
+            list was cut. Empty when the list is current and complete.
+          dataType: string
+        - id: deleted
+          name: Deleted Flag
+          description: True on the final row written when the asset is deleted.
           dataType: boolean
