@@ -4,11 +4,18 @@ The shared, protocol-agnostic core of the IronFlock data collector app family
 (MTConnect, Modbus, BACnet, IO-Link, OPC UA, Profinet).
 
 It owns the IronFlock side of every collector: the gateway's registration,
-following the users' gateway settings, assets and datapoint settings live,
-one collection task per asset (polled or protocol-pushed), the datapoints
-catalog, measurements assembly, asset online/offline/paused state tracking,
-data-write gating, and refreshing the app's transforms after its writes. Each
-collector app contributes only a protocol adapter and its platform templates.
+following the users' gateway settings and the asset model live (connections,
+assets, asset types and their datapoints), resolving each asset's datapoint
+list into `resolved_datapoints`, one collection task and one session per
+connection (polled or protocol-pushed), measurements assembly, asset
+online/offline/paused state tracking, data-write gating, and refreshing the
+app's transforms after its writes. Each collector app contributes only a
+protocol adapter and its platform templates: the core owns the datapoint
+list, the adapter owns the wire.
+
+Version 4.0 is a breaking release. It replaces the model of v3 (one `assets`
+row is one connection, keyed by `gateway_id` and `asset_name`) with the asset
+model. See [Migrating from v3](#migrating-from-v3).
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the core contract, the data model
 and the per-protocol mapping. The canonical table structure every app must
@@ -17,39 +24,90 @@ provide in its backend ships as
 
 ## Tables
 
-Seven tables, each with one writer (`gateway_id` is the gateway's
-`DEVICE_KEY` everywhere):
+The chain is gateway, connection, asset, datapoint. A connection is what a
+gateway dials; an asset is a machine or one of its parts, read through a
+connection; an asset type says what a kind of machine has. Every table has
+one writer (`gateway_id` is the gateway's `DEVICE_KEY` everywhere):
 
 | Table | Written by |
-|---|---|
+| --- | --- |
 | `gateway_registry` | the gateway about itself, at startup; the board writes only `{gateway_id, deleted: true}` |
 | `gateway_settings` | the board (per-gateway settings: `store_data`, `buffer_size`, app columns) |
-| `assets` | the board's forms and the AI assistant (config_core) |
-| `datapoints` | the gateway (the catalog) |
-| `datapoint_settings` | the board and the AI assistant (`enabled`, `change_detection`, demo tuning, `configured_by`) |
+| `asset_types` | the board and the AI assistant (config_core) |
+| `asset_type_datapoints` | the board and the AI assistant |
+| `connections` | the board and the AI assistant; the gateway once per row it creates (migration, discovery) |
+| `asset_instances` | the board and the AI assistant; the gateway once per row it creates |
+| `asset_datapoints` | the board and the AI assistant; the gateway once, with an asset it migrates |
+| `resolved_datapoints` | the gateway of the asset's connection (the complete datapoint list of an asset) |
+| `asset_status` | the gateway of the asset's connection |
 | `measurements` | the gateway |
-| `assetstatus` | the gateway |
+
+`measurements` rows carry `asset_id`, `asset_name` and `gateway_id`, plus
+`data`. The apps add their driver, endpoint and security columns to
+`connections`, and nothing to the datapoint tables: what a protocol needs per
+datapoint beyond `address` goes into the JSON column `protocol`.
+
+The four tables of v3 (`assets`, `datapoints`, `datapoint_settings`,
+`assetstatus`) stay in every app's template unchanged, and no table is
+removed. IronFlock fixes a table's entity key with the first release that
+contains the table, so the asset model has tables of its own. Gateways that
+run 4.0 never write the four tables. They read `assets` and the switches
+(`datapoint_settings`, or `datapoints` for an app on the older layout) only
+in the migration, at their start.
 
 ## Usage in a collector app
 
 ```
 # requirements.txt
-ironflock-collector-core @ git+https://github.com/RecordEvolutionApps/collector_core.git@main
+ironflock-collector-core @ git+https://github.com/IronFlockApps/collector_core.git@v4.0.0
 ```
 
 ```python
-from collector_core import Collector
-from protocols.myprotocol import MyAdapter
+from ironflock import IronFlock
+
+from collector_core import Collector, ProtocolAdapter, ProtocolSession
+
+
+class MySession(ProtocolSession):
+    def __init__(self, connection):
+        # No I/O here: sessions are also created in demo mode.
+        self.connection = connection
+
+    async def read_values(self, assets):
+        # assets: [{"asset": <asset_instances row>,
+        #           "datapoints": [<resolved_datapoints rows>]}, ...]
+        # Returns {asset_id: {datapoint_id: raw_value}}. Raise when the
+        # connection failed; return an exception as one asset's value when
+        # only that asset failed.
+        result = {}
+        for entry in assets:
+            asset = entry["asset"]
+            result[asset["asset_id"]] = {
+                dp["datapoint_id"]: await read_one(self.connection, dp["address"])
+                for dp in entry["datapoints"]
+            }
+        return result
+
+
+class MyAdapter(ProtocolAdapter):
+    def create_session(self, connection):
+        # `connection` is the connections row with the app's own columns.
+        return MySession(connection)
+
+    def format_value(self, asset, datapoint, raw_value):
+        return raw_value
+
 
 collector = Collector(
     device_name=DEVICE_NAME,
     device_key=DEVICE_KEY,
     adapter=MyAdapter(),
+    app_name="MyCollector",
     # optional: transforms to refresh after the core writes or applies a
     # table, per table in bottom-up order (needs ironflock >= 1.11.0)
     refresh_transforms={
-        "assetstatus": ["asset_status_counts", "asset_overview"],
-        "assets": ["asset_overview"],
+        "asset_status": ["asset_status_counts", "asset_overview"],
+        "asset_instances": ["asset_overview"],
         "gateway_registry": ["gateway_overview"],
     },
 )
@@ -58,65 +116,111 @@ collector.set_ironflock(ironflock)
 ironflock.run()
 ```
 
+`read_one` stands for the app's own protocol call. A push protocol overrides
+`ProtocolSession.stream(assets_provider, interval)` instead of implementing
+`read_values`; see ARCHITECTURE.md, "The protocol seam".
+
 Constructor arguments: `device_name`, `device_key`, `adapter`, `store_data`
 (default when `gateway_settings` sets none), `on_error`, `ports` (remote-access
-ports for the gateway's `url` column), `refresh_transforms`. An adapter that
-writes a table of its own maps it in `refresh_transforms` and calls
-`collector.request_refresh(table)` after writing.
+ports for the gateway's `url` column), `refresh_transforms`, `app_name`. An
+adapter that writes a table of its own maps it in `refresh_transforms` and
+calls `collector.request_refresh(table)` after writing.
 
-## Migrating from v2
+`app_name` is the app's technical name, for example `PLCCollector`. It goes
+into the ids of migrated rows, so it is required when the adapter implements
+`migrate_asset`, and it must never change afterwards. An adapter may also
+override `make_entry`, `discover_datapoints`, `migrate_asset`,
+`apply_settings` and `start_background`, and a session `demo_values` and
+`close`.
 
-v3 splits the users' settings out of the tables the gateway writes. In the
-app:
+## Migrating from v3
 
-1. **Data template.** Take the seven v3 tables from
-   [collector_core/data-template.yml](collector_core/data-template.yml) (its
-   first block; the tables of the asset model below them are the contract of
-   4.0, which this version does not use):
-   - add `gateway_registry` (identity `maintainLatestFlagFor:
-     [gateway_id]`), which replaces v2's `gateways`. IronFlock refuses to
-     change the entity key of an existing table, and v2's `gateways` is keyed
-     by `gateway_name`, so the registry is a new table. Keep v2's
-     `gateways` table in the template unchanged; the core no longer writes
-     it, and the board no longer reads it.
-   - `assets`: remove `dropAfter` (nothing rewrites an unchanged asset, so
-     its row must not age out).
-   - add `gateway_settings` (`gateway_id`, `store_data`, `buffer_size`) and
-     move the app's own per-gateway settings columns there (e.g.
-     `iodd_autofetch`).
-   - `datapoints`: drop `enabled` and `change_detection`; `demo_value` /
-     `demo_variance` stay as optional defaults the adapter derives.
-   - add `datapoint_settings` (`gateway_id`, `asset_name`, `datapoint_id`,
-     `enabled`, `change_detection`, `demo_value`, `demo_variance`,
-     `configured_by`), without `dropAfter`.
-2. **Board.** The gateway settings form writes `gateway_settings` with the
-   gateway's `gateway_id`. The gateway delete form writes `{gateway_id,
-   deleted: true}` to `gateway_registry`. The datapoint form writes
-   `datapoint_settings` (`configured_by: "board"`); the AI assistant writes
-   the same table with `configured_by: "agent"`. Bindings that read
-   `gateways` read `gateway_registry` and join on `gateway_id`, not
-   `gateway_name`.
-3. **Code.** Pass `refresh_transforms` for the transforms the board shows.
-   `collector.gateway` is now `collector.settings` (the `gateway_settings`
-   row); `apply_settings` receives that row. `Collector.soft_delete_asset`,
-   `Collector.load_gateway` and `USER_DATAPOINT_COLUMNS` are gone
-   (`DATAPOINT_SETTINGS_COLUMNS` names the columns the core reads).
-   Incomplete asset rows are no longer deleted by the gateway: the user
-   deletes them on the board.
-4. **Data.** Existing per-gateway settings revert to their defaults once:
-   they lived in `gateways` keyed by `gateway_name`, and the core reads
-   `gateway_settings` keyed by `gateway_id`. Per-datapoint switches set in v2
-   lived in the catalog and revert the same way unless the app copies them
-   into `datapoint_settings`.
+Version 4.0 changes the data model, the protocol seam and what users edit.
+In the app:
+
+1. **Data template.** Take the tables of the asset model from the second
+   block of [collector_core/data-template.yml](collector_core/data-template.yml):
+   `asset_types`, `asset_type_datapoints`, `connections`, `asset_instances`,
+   `asset_datapoints`, `resolved_datapoints` and `asset_status`. Add
+   `asset_id` to `measurements`. Put the app's driver, endpoint and security
+   columns on `connections`. Keep `assets`, `datapoints`,
+   `datapoint_settings` and `assetstatus` unchanged (the template's
+   descriptions say they are tables of v3); no table is removed.
+2. **The adapter seam.** What changes for the adapter and its session:
+
+   | v3 | 4.0 |
+   | --- | --- |
+   | `create_session(asset)`, one session and task per asset | `create_session(connection)`, one session and task per connection |
+   | `prepare_datapoints(asset, store)` and `DatapointStore` | removed. The core resolves the list and writes `resolved_datapoints`. The optional `discover_datapoints(connection, asset)` returns the datapoints a device describes |
+   | `resolve_each_cycle` | removed. The core resolves when a followed row changes, and discovers again when a session raises `DatapointsChanged` |
+   | `read_values(datapoints)` returns `{datapoint_id: raw}` | `read_values(assets)` returns `{asset_id: {datapoint_id: raw}}` |
+   | `stream(datapoints_provider, interval)` yields `(datapoints, raw)` | `stream(assets_provider, interval)` yields `{asset_id: {datapoint_id: raw}}` |
+   | a datapoint dict has `id`, `name`, `units` | a datapoint dict is the resolved row: `datapoint_id`, `name`, `unit`, `data_type`, `scale`, `address`, `protocol`, ... |
+   | an exception raised by `read_values` or `stream` sets the asset offline | a raised exception means the connection failed: all its assets go offline. An exception returned as one asset's value (`{asset_id: DeviceReadError(...)}`) sets only that asset offline |
+
+   `format_value(asset, datapoint, raw)` and `make_entry` keep their shape;
+   `asset` is the `asset_instances` row, and `make_entry` still writes
+   `units` into `measurements.data`. `assets` is a list of
+   `{"asset": <asset_instances row>, "datapoints": [<resolved rows>]}`, one
+   entry per running asset of the connection that has at least one datapoint.
+3. **What moved where for users.**
+   - `collect_interval` and `demo_mode` are on the connection.
+   - `enabled` is on the connection and on the asset. There is no
+     per-datapoint `enabled` switch any more.
+   - `change_detection` is a column of `asset_datapoints`.
+   - What the app's protocol needs per datapoint beyond `address` goes into
+     the JSON column `protocol`.
+   - Machines of one type share their addresses. A placeholder `{name}` in
+     an address (or in a text value of `protocol`) takes its value from the
+     asset's `address_params`. Write a literal brace as `{{` or `}}`.
+4. **The migration of existing installs.** Pass `app_name` to `Collector`,
+   and implement `migrate_asset(old_asset)` in the adapter. It maps one live
+   row of the old `assets` table to the app's connection columns and the
+   datapoints of its `datapoint_spec`, or returns None for an asset that is
+   not carried over. Set `migration_switch_table` to `"datapoints"` for an
+   app whose switches are on the old `datapoints` table, or to `None` for an
+   app without switches; the default is `"datapoint_settings"`. The core then
+   does the rest:
+   - It runs at every start of a gateway on 4.0, before the first reconcile
+     pass. A gateway reads its own old rows only.
+   - It writes a connection, an asset and the asset's datapoint rows per live
+     old asset, with `configured_by: "migration"`, and writes a row only if
+     its table has no row with that key yet (deleted ones count). So a second
+     run writes nothing, an interrupted run is completed, and a row a user
+     edited or deleted is left alone.
+   - The ids are derived from the app name, the gateway id and the asset name,
+     so they are the same on every run. `migrated_connection_id(app_name,
+     gateway_id, asset_name)` and `migrated_asset_id(...)` (both exported)
+     compute them, so another app can join old readings to a migrated asset.
+   - The asset keeps its name, so a filter on `gateway_id` and `asset_name`
+     finds the readings from before and after the migration.
+   - The old `enabled` of a datapoint is not carried over: a datapoint that
+     was switched off is collected after the migration, and a user deletes
+     it from the asset if not wanted.
+5. **The board and the assistant.** Forms and tools write the new tables
+   (`connections`, `asset_instances`, `asset_types`, `asset_type_datapoints`,
+   `asset_datapoints`). A board binds an asset's datapoint list to
+   `resolved_datapoints` and an asset's state to `asset_status`. Transforms
+   over `assetstatus` have to be repointed to `asset_status`, because the old
+   table is no longer written by gateways on 4.0. Map the new tables in
+   `refresh_transforms`.
+6. **Mixed versions.** An app update changes the tables and the board for the
+   whole project at once, but each gateway only when it is online. A gateway
+   still on v3 keeps collecting on the old tables until it updates, and then
+   migrates; its readings carry no `asset_id`. A gateway on 4.0 writes the
+   version of the package into `gateway_registry.info.collector_core`; the
+   key is absent on a v3 gateway, so a board can mark the gateways that are
+   not updated yet.
+
+Migrating from v2 is described in the README at the tag `v3.0.1`.
 
 ## Releasing a new version
 
 There is no PyPI package: collector apps install the core straight from this Git
-repo and pin a tag (see "Usage" above, but prefer a tag over `@main` for
-reproducible builds):
+repo and pin a tag (always pin a tag, not `@main`, for reproducible builds):
 
 ```
-ironflock-collector-core @ git+https://github.com/RecordEvolutionApps/collector_core.git@v2.3.0
+ironflock-collector-core @ git+https://github.com/IronFlockApps/collector_core.git@v4.0.0
 ```
 
 So a release is a version bump committed on `main` plus a matching `vX.Y.Z` tag,
@@ -127,8 +231,8 @@ after which each consuming app re-pins to the new tag. Keep the Git tag and the
 
 Judge `MAJOR.MINOR.PATCH` by the contract the core exposes to apps — the
 `ProtocolAdapter` / `ProtocolSession` interface (`collector_core/adapter.py`),
-the canonical table schema (`collector_core/data-template.yml`), and the
-gateway/asset/datapoint columns the core reads:
+the `Collector` constructor and public methods, the canonical table schema
+(`collector_core/data-template.yml`), and the columns the core reads:
 
 - **PATCH** — internal fix, no contract change (e.g. a buffer-flush tweak).
 - **MINOR** — backward-compatible addition (new optional adapter hook or column,
@@ -165,25 +269,30 @@ outages, and the outage report on recovery comes from it.
 
 1. Pick the new version per semver above.
 2. Bump `version` in `pyproject.toml`.
-3. Update `README.md` / `ARCHITECTURE.md` if the contract changed; note the new
-   minimum `ironflock` version if it changed.
-4. Commit on `main`, e.g. `Bulk buffer flush (v2.3.0)`.
+3. Update `README.md` / `ARCHITECTURE.md` if the contract changed, and add the
+   release to `CHANGELOG.md`; note the new minimum `ironflock` version if it
+   changed.
+4. Commit on `main`, e.g. `Bulk buffer flush (v4.0.1)`.
 5. Tag and push (tag == `pyproject.toml` version):
 
    ```bash
-   git tag v2.3.0
+   git tag v4.0.0
    git push origin main --tags
    ```
 
-6. Re-pin each consuming app's `requirements.txt` to `@v2.3.0` (and bump its
+   `just release X.Y.Z` does steps 2, 4 and 5: it runs the tests, bumps the
+   version, commits, tags and pushes, and only from a clean `main`.
+
+6. Re-pin each consuming app's `requirements.txt` to `@v4.0.0` (and bump its
    `ironflock` pin if this release raised the minimum), then redeploy.
 
 ### Re-pin the consuming apps
 
-Every app that pins this repo — the collector family listed at the top
-(`iolink_collector`, `modbus_collector`, `mtconnect_collector`,
-`bacnet_collector`, `plc_collector`, `mqtt_collector`, `smartview`,
-`TRUMPF_QDS`) and `data_relay`, which imports `collector_core.errors`. Find
+Every app that pins this repo — the collectors (`plc_collector`,
+`iolink_collector`, `mtconnect_collector`, `bacnet_collector`,
+`mqtt_collector`, `rest_collector`, `TRUMPF_QDS`, and `modbus_collector` and
+`smartview`, which are still on v2) and `data_relay`, which imports
+`collector_core.errors`. Find
 them with `grep -rn collector_core.git ../*/requirements.txt ../*/*/requirements.txt`. An app keeps running on its old pinned tag
 until you bump it, so apps can be migrated one at a time.
 
@@ -193,7 +302,7 @@ In one app, install the new tag and smoke-test in demo mode before rolling out:
 
 ```bash
 pip install --force-reinstall \
-  "ironflock-collector-core @ git+https://github.com/RecordEvolutionApps/collector_core.git@v2.3.0"
+  "ironflock-collector-core @ git+https://github.com/IronFlockApps/collector_core.git@v4.0.0"
 ```
 
 ## LICENSE

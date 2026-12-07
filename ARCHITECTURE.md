@@ -780,16 +780,17 @@ engineering units.
 Apps depend on this package via `requirements.txt`:
 
 ```
-ironflock-collector-core @ git+https://github.com/RecordEvolutionApps/collector_core.git@main
+ironflock-collector-core @ git+https://github.com/IronFlockApps/collector_core.git@v4.0.0
 ```
 
-Pin a tag (e.g. `@v2.0.0`) for reproducible fleet builds. App Docker images
+Always pin a tag, never `@main`, for reproducible fleet builds. App Docker images
 need the `git` binary for pip's git support (`apt-get install git` in the
 Dockerfile). The package has zero runtime dependencies — the ironflock SDK
 handle is injected by each app's `main.py`:
 
 ```python
-collector = Collector(device_name=DEVICE_NAME, device_key=DEVICE_KEY, adapter=MyAdapter())
+collector = Collector(device_name=DEVICE_NAME, device_key=DEVICE_KEY, adapter=MyAdapter(),
+                      app_name="MyCollector")  # app_name: for the migration from v3
 ironflock = IronFlock(mainFunc=collector.run)
 collector.set_ironflock(ironflock)
 ironflock.run()

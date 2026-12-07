@@ -126,8 +126,11 @@ data:
     # and asset_instances.
     - tablename: assets
       description: >-
-        The assets (machines, controllers, servers) each gateway collects from. Written by the board's forms and
-        the AI assistant (config_core); the gateway follows its own rows and never writes this table.
+        A table of v3, kept unchanged because IronFlock cannot change a table's entity key. One row was one
+        connection with its datapoint spec, keyed by gateway_id and asset_name. Nothing writes it on gateways
+        that run collector_core 4.0; the board and the AI assistant write connections and asset_instances
+        instead. The migration of 4.0 reads a gateway's live rows when the gateway starts, to carry them over; a
+        gateway still on v3 keeps using the table until it updates.
       chunkTimeInterval: 1 month
       maintainLatestFlagFor: ['gateway_id', 'asset_name']
       columns:
@@ -176,8 +179,10 @@ data:
     # here (v2's layout); successor: resolved_datapoints.
     - tablename: datapoints
       description: >-
-        The catalog of value streams per asset, written only by the gateway (discovery, the datapoint spec,
-        soft-deletes when a datapoint or its asset is gone). Holds what the device knows, never user settings.
+        A table of v3, kept unchanged because IronFlock cannot change a table's entity key. It was the catalog of
+        value streams per asset, written by the gateway. Nothing writes it on gateways that run collector_core
+        4.0; resolved_datapoints replaces it. The migration of 4.0 reads it only for an app that kept its
+        per-datapoint switches here (the layout of v2); a gateway still on v3 keeps using it until it updates.
       chunkTimeInterval: 1 day
       dropAfter: 3 months
       maintainLatestFlagFor: ['gateway_id', 'asset_name', 'datapoint_id']
@@ -234,8 +239,11 @@ data:
     # (enabled has none).
     - tablename: datapoint_settings
       description: >-
-        Users' per-datapoint switches, written by the board and the AI assistant (configured_by says which).
-        The gateway follows its own rows (subscribe, then read the latest) and never writes this table.
+        A table of v3, kept unchanged because IronFlock cannot change a table's entity key. It held the users'
+        per-datapoint switches. Nothing writes it on gateways that run collector_core 4.0; asset_datapoints
+        replaces it (there is no per-datapoint enabled switch any more). The migration of 4.0 reads a gateway's
+        rows when the gateway starts, to carry over change_detection and the demo values; a gateway still on v3
+        keeps using the table until it updates.
       chunkTimeInterval: 1 month
       maintainLatestFlagFor: ['gateway_id', 'asset_name', 'datapoint_id']
       columns:
@@ -325,7 +333,11 @@ data:
     # (gateway_id, asset_name). Not read or written by collector_core 4.0;
     # successor: asset_status.
     - tablename: assetstatus
-      description: Asset state transitions (online, offline, paused). Written by the gateway.
+      description: >-
+        A table of v3, kept unchanged because IronFlock cannot change a table's entity key. It held the asset
+        state transitions (online, offline, paused). Nothing writes it on gateways that run collector_core 4.0,
+        and the migration does not read it; asset_status replaces it. A gateway still on v3 keeps writing it
+        until it updates.
       chunkTimeInterval: 1 week
       dropAfter: 3 months
       maintainLatestFlagFor: ['gateway_id', 'asset_name']

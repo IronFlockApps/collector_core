@@ -401,6 +401,17 @@ framework" above. The id recipe and the app's hook are in `ARCHITECTURE.md`,
   over only when the adapter discovers datapoints. Without discovery it
   would add a datapoint without an address to the asset.
 
+WP-1.4 (demo mode on types) needed no code of its own: the resolver of
+WP-1.2 carries `demo_value` and `demo_variance` from the type into the
+resolved rows, and the session keeps one walk per asset and datapoint.
+`tests/test_types.py` has the test (a demo connection with two packers of
+one type), and `ARCHITECTURE.md`, "Demo mode", the description. A demo asset
+needs its address parameters like any other asset of the type; without them
+its list is not built.
+
+Released as 4.0.0 on 2026-12-07 (WP-1.5): `README.md` has the steps for an
+app that re-pins ("Migrating from v3"), `CHANGELOG.md` the changes.
+
 ## Affected apps
 
 Checked on 2026-12-07 in the ironflock-apps workspace. The milestones in
