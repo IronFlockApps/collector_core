@@ -1,19 +1,16 @@
-"""Per-datapoint demo signals: the walk, the boolean state, and the settings merge."""
+"""Per-datapoint demo signals: the walk, the boolean state, and the session
+default that the core calls once per asset."""
 
 import random
 
-from collector_core.adapter import (
-    DATAPOINT_SETTINGS_COLUMNS,
-    DEMO_DATAPOINT_COLUMNS,
-    ProtocolAdapter,
-    ProtocolSession,
-)
-from collector_core.collector import Collector
+from collector_core.adapter import DEMO_DATAPOINT_COLUMNS, ProtocolSession
 from collector_core.demo import DemoSignal
+from collector_core.resolver import DATAPOINT_COLUMNS
 
 
-def dp(id="t", **extra):
-    return {"id": id, "name": id, "units": "", **extra}
+def dp(id="t", asset_id="a1", **extra):
+    """A resolved datapoint row."""
+    return {"asset_id": asset_id, "datapoint_id": id, "name": id, "unit": "", **extra}
 
 
 def samples(datapoint, n=40, seed=7):
@@ -121,76 +118,20 @@ def test_session_reuses_one_signal_so_the_walk_continues():
     assert session.demo_signal is session.demo_signal
 
 
-# --- settings merge --------------------------------------------------------
-#
-# Effective demo tuning: the datapoint_settings value when it is not null, then
-# the catalog row's default, then the adapter's resolved dict.
-
-class _Adapter(ProtocolAdapter):
-    async def prepare_datapoints(self, asset, store):
-        return []
-
-    def create_session(self, asset):
-        return None
-
-    def format_value(self, asset, datapoint, raw):
-        return raw
-
-
-def _collector(catalog=(), settings=()):
-    c = Collector(device_name="d", device_key=1, adapter=_Adapter())
-    c.datapoints[:] = list(catalog)
-    for row in settings:
-        c.datapoint_settings[(row["asset_name"], row["datapoint_id"])] = row
-    return c
-
-
-def test_settings_demo_values_reach_the_datapoints():
-    c = _collector(settings=[{"asset_name": "a1", "datapoint_id": "t",
-                              "demo_value": "75", "demo_variance": "2"}])
-    assert c._with_demo_config("a1", [dp("t")]) == [dp("t", demo_value="75", demo_variance="2")]
-
-
-def test_the_catalog_default_applies_without_a_setting():
-    c = _collector(catalog=[{"asset_name": "a1", "datapoint_id": "t",
-                             "demo_value": "20", "demo_variance": 1}])
-    assert c._with_demo_config("a1", [dp("t", demo_value=5)]) == [
-        dp("t", demo_value="20", demo_variance=1)
-    ]
-
-
-def test_settings_win_over_the_catalog_and_the_adapter_per_column():
-    c = _collector(
-        catalog=[{"asset_name": "a1", "datapoint_id": "t", "demo_value": "20", "demo_variance": 1}],
-        settings=[{"asset_name": "a1", "datapoint_id": "t", "demo_value": "80", "demo_variance": None}],
-    )
-    merged = c._with_demo_config("a1", [dp("t", demo_value=75, demo_variance=2)])
-    # the board's value wins; its null variance falls back to the catalog's
-    assert merged[0]["demo_value"] == "80" and merged[0]["demo_variance"] == 1
-
-
-def test_the_adapters_value_stays_when_neither_table_sets_one():
-    c = _collector(settings=[{"asset_name": "a1", "datapoint_id": "t", "demo_value": "80"}])
-    merged = c._with_demo_config("a1", [dp("t", demo_value=75, demo_variance=2)])
-    assert merged[0]["demo_value"] == "80" and merged[0]["demo_variance"] == 2
-
-
-def test_settings_of_another_asset_do_not_apply():
-    c = _collector(settings=[{"asset_name": "a2", "datapoint_id": "t", "demo_value": "80"}])
-    original = dp("t")
-    assert c._with_demo_config("a1", [original])[0] is original
-
-
-def test_unconfigured_datapoints_pass_through_untouched():
-    c = _collector(catalog=[{"asset_name": "a1", "datapoint_id": "t", "demo_value": None}],
-                   settings=[{"asset_name": "a1", "datapoint_id": "t", "demo_value": None}])
-    original = dp("t")
-    merged = c._with_demo_config("a1", [original, dp("other")])
-    assert merged[0] is original and merged[1] is not None
-    assert _collector()._with_demo_config("a1", [original])[0] is original
+def test_the_same_datapoint_of_two_assets_wanders_on_its_own():
+    # One session serves every asset of a connection, so its signal must not
+    # mix the walks of two machines of one type.
+    random.seed(2)
+    session = _Session()
+    for _ in range(20):
+        session.demo_values([dp("t", "a1", demo_value=10, demo_variance=1)])
+        session.demo_values([dp("t", "a2", demo_value=500, demo_variance=5)])
+    (a1,) = session.demo_values([dp("t", "a1", demo_value=10, demo_variance=1)]).values()
+    (a2,) = session.demo_values([dp("t", "a2", demo_value=500, demo_variance=5)]).values()
+    assert 9.0 <= a1 <= 11.0 and 495.0 <= a2 <= 505.0
 
 
 # --- contract --------------------------------------------------------------
 
-def test_demo_columns_are_datapoint_settings():
-    assert set(DEMO_DATAPOINT_COLUMNS) <= set(DATAPOINT_SETTINGS_COLUMNS)
+def test_demo_columns_are_datapoint_columns():
+    assert set(DEMO_DATAPOINT_COLUMNS) <= set(DATAPOINT_COLUMNS)

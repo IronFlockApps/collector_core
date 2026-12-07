@@ -11,7 +11,7 @@ import json
 import math
 from datetime import datetime, timezone
 
-from collector_core.adapter import DatapointStore, ProtocolAdapter, emit_error
+from collector_core.adapter import ProtocolAdapter, emit_error
 from collector_core.collector import Collector
 from collector_core.storable import repair_text, storable
 
@@ -23,10 +23,7 @@ async def _settle(c):
 
 
 class _Adapter(ProtocolAdapter):
-    async def prepare_datapoints(self, asset, store):
-        return []
-
-    def create_session(self, asset):
+    def create_session(self, connection):
         return None
 
     def format_value(self, asset, dp, raw):
@@ -75,8 +72,16 @@ def _collector():
     return c
 
 
-def _datapoints(*ids):
-    return [{"id": i, "name": i, "units": ""} for i in ids]
+def _asset(c, asset_id, *datapoint_ids):
+    """An asset this gateway serves, with a resolved list of ``datapoint_ids``."""
+    c.connections["c1"] = {"connection_id": "c1", "gateway_id": 1}
+    row = c.asset_instances[asset_id] = {"asset_id": asset_id, "name": asset_id,
+                                         "connection_id": "c1"}
+    c._dp_loaded.add(asset_id)
+    c.resolved[asset_id] = {
+        i: {"asset_id": asset_id, "datapoint_id": i, "name": i, "unit": ""} for i in datapoint_ids
+    }
+    return row
 
 
 # ------------------------------------------------------------- the rule itself
@@ -142,11 +147,11 @@ def test_repair_text_only_touches_text_that_needs_it():
 
 async def test_a_poisoned_row_no_longer_blocks_other_assets():
     c = _collector()
-    bad = {"asset_name": "Bad"}
-    good = {"asset_name": "Good"}
-    await c._publish_batch(bad, _datapoints("v"), {"v": "\ud800 boom"})
-    await c._publish_batch(good, _datapoints("t"), {"t": 21.5})
-    await c._publish_batch(bad, _datapoints("v"), {"v": float("nan")})
+    bad = _asset(c, "Bad", "v")
+    good = _asset(c, "Good", "t")
+    await c._publish_asset(bad, {"v": "\ud800 boom"})
+    await c._publish_asset(good, {"t": 21.5})
+    await c._publish_asset(bad, {"v": float("nan")})
     await _settle(c)
 
     assert not c._buffer and not c._link_down
@@ -158,10 +163,11 @@ async def test_a_poisoned_row_no_longer_blocks_other_assets():
 
 async def test_a_repair_is_reported_once_per_asset_and_kind():
     c = _collector()
+    bad, other = _asset(c, "Bad", "v"), _asset(c, "Other", "v")
     for _ in range(3):
-        await c._publish_batch({"asset_name": "Bad"}, _datapoints("v"), {"v": "\ud800"})
-    await c._publish_batch({"asset_name": "Bad"}, _datapoints("v"), {"v": float("nan")})
-    await c._publish_batch({"asset_name": "Other"}, _datapoints("v"), {"v": "\ud800"})
+        await c._publish_asset(bad, {"v": "\ud800"})
+    await c._publish_asset(bad, {"v": float("nan")})
+    await c._publish_asset(other, {"v": "\ud800"})
 
     warnings = [r for r in c.ironflock.reported if r[1] == "warn"]
     assert len(warnings) == 3  # Bad/text, Bad/number, Other/text
@@ -171,15 +177,16 @@ async def test_a_repair_is_reported_once_per_asset_and_kind():
 
 async def test_an_offline_detail_with_a_surrogate_is_stored():
     c = _collector()
-    await c.set_asset_status({"asset_name": "A"}, "offline", "decode failed: \ud800")
+    _asset(c, "A")
+    await c._set_status("A", "offline", "decode failed: \ud800")
     await _settle(c)
-    rows = [row for table, rows in c.ironflock.calls for row in rows if table == "assetstatus"]
+    rows = [row for table, rows in c.ironflock.calls for row in rows if table == "asset_status"]
     assert rows and rows[0]["detail"] == "decode failed: \\ud800"
 
 
-async def test_publish_batch_does_not_print_every_row(capsys):
+async def test_publishing_does_not_print_every_row(capsys):
     c = _collector()
-    await c._publish_batch({"asset_name": "A"}, _datapoints("v"), {"v": 1})
+    await c._publish_asset(_asset(c, "A", "v"), {"v": 1})
     await _settle(c)
     # A healthy write path is silent: the device log is not a row log.
     assert capsys.readouterr().out == ""
@@ -192,21 +199,23 @@ async def test_emit_error_repairs_its_texts():
     assert platform.reported == [("bad \\ud800", "warn", "shown \\udc80")]
 
 
-# ------------------------------------------------------------ the store's writes
+# --------------------------------------------------------- the resolved rows
 
 
-async def test_the_store_writes_a_repaired_catalog_row_once():
-    platform = StrictPlatform()
-    datapoints = []
-    store = DatapointStore(platform, 1, datapoints)
-    payload = {"datapoint_id": "k", "asset_name": "A", "gateway_id": 1,
-               "name": "kitchen \ud800", "deleted": False}
-    await store.upsert("A", [payload])
-    await store.upsert("A", [payload])  # unchanged after repair: not rewritten
-    assert len(platform.calls) == 1
-    assert platform.calls[0][1][0]["name"] == "kitchen \\ud800"
-    await store.prune("A", [])
-    assert platform.calls[-1][1][0]["deleted"] is True
+async def test_a_repaired_resolved_row_is_written_once():
+    c = _collector()
+    asset = _asset(c, "A")
+    c.resolved["A"] = {}
+    c.asset_datapoints["A"] = {"k": {"asset_id": "A", "datapoint_id": "k", "name": "kitchen \ud800"}}
+    await c._resolve_asset("A", asset)
+    await c._resolve_asset("A", asset)  # unchanged after repair: not written again
+    await _settle(c)
+    rows = [row for table, rows in c.ironflock.calls for row in rows if table == "resolved_datapoints"]
+    assert len(rows) == 1 and rows[0]["name"] == "kitchen \\ud800"
+    c.asset_datapoints["A"]["k"] = {**c.asset_datapoints["A"]["k"], "deleted": True}
+    await c._resolve_asset("A", asset)
+    await _settle(c)
+    assert c.ironflock.calls[-1][1][0]["deleted"] is True
 
 
 def test_the_process_output_tolerates_lone_surrogates():

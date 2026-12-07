@@ -4,11 +4,9 @@ See ARCHITECTURE.md for the full core contract and data model.
 """
 
 from collector_core.adapter import (
-    DATAPOINT_SETTINGS_COLUMNS,
     DEMO_DATAPOINT_COLUMNS,
     PLATFORM_COLUMNS,
     DatapointsChanged,
-    DatapointStore,
     ProtocolAdapter,
     ProtocolSession,
 )
@@ -21,19 +19,21 @@ from collector_core.errors import (
     DeviceReadError,
     SettingsError,
 )
+from collector_core.resolver import DATAPOINT_COLUMNS
 
 __all__ = [
     "Collector",
     "ProtocolAdapter",
     "ProtocolSession",
-    "DatapointStore",
     "DatapointsChanged",
     # Demo mode — adapters with a non-scalar raw shape drive their own
     # DemoSignal; the columns are the per-datapoint contract behind it.
     "DemoSignal",
     "PLATFORM_COLUMNS",
-    "DATAPOINT_SETTINGS_COLUMNS",
     "DEMO_DATAPOINT_COLUMNS",
+    # The datapoint columns the core defines, the same on the type, the asset
+    # and the resolved level.
+    "DATAPOINT_COLUMNS",
     # Error hierarchy — adapters raise these; the core reports them.
     "CollectorError",
     "ConfigurationError",

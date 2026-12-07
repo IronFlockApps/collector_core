@@ -1,21 +1,26 @@
 """Protocol-agnostic collector core.
 
 Owns everything that is identical regardless of the wire protocol: registering
-the gateway, following the board-written configuration tables
-(``gateway_settings``, ``assets``, ``datapoint_settings``) subscribe-first,
-managing one collection task per asset (paced polling or protocol-pushed
-streams), keeping the ``datapoints`` catalog, assembling the ``measurements``
-payload, tracking asset online/offline/paused state in ``assetstatus``,
-writing to IronFlock, and refreshing the app's transforms after its writes.
-All protocol specifics are delegated to an injected ``ProtocolAdapter`` (see
-``collector_core.adapter``).
+the gateway, following the board-written tables of the asset model
+(``connections``, ``asset_instances``, ``asset_types``,
+``asset_type_datapoints``, ``asset_datapoints``) and ``gateway_settings``
+subscribe-first, resolving each asset's datapoint list and writing it to
+``resolved_datapoints``, running one collection task and one protocol session
+per connection (paced polling or protocol-pushed streams), assembling the
+``measurements`` rows, tracking each asset's online/offline/paused state in
+``asset_status``, writing to IronFlock, and refreshing the app's transforms
+after its writes. All protocol specifics are delegated to an injected
+``ProtocolAdapter`` (see ``collector_core.adapter``).
 
-Data writes (measurements, datapoints, assetstatus) can be disabled per
-gateway via the ``store_data`` setting for forward-only deployments;
-configuration is still read live from the platform.
+A gateway serves the connections whose ``gateway_id`` is its device key and
+the assets on those connections. Data writes (measurements, resolved
+datapoints, asset status) can be disabled per gateway via the ``store_data``
+setting for forward-only deployments; configuration is still read live from
+the platform.
 """
 
 import asyncio
+import json
 import os
 import sys
 import time
@@ -24,14 +29,10 @@ from collections import deque
 from contextlib import aclosing
 from datetime import datetime, timezone
 
-from collector_core.adapter import (
-    DEMO_DATAPOINT_COLUMNS,
-    PLATFORM_COLUMNS,
-    DatapointStore,
-    DatapointsChanged,
-    emit_error,
-)
+from collector_core import resolver
+from collector_core.adapter import PLATFORM_COLUMNS, DatapointsChanged, emit_error
 from collector_core.errors import CollectorError
+from collector_core.resolver import is_deleted
 from collector_core.storable import storable
 
 # Max data rows buffered locally while the cloud link is down, when the
@@ -50,12 +51,12 @@ BULK_CHUNK_MAX = 5000
 _UNSET = object()
 
 # Keeping entity rows alive. Table retention (dropAfter) drops whole chunks,
-# the latest row of an entity included, so a catalog row or an asset status
-# that never changes ages out of its table and the board loses the datapoint.
-# The core rewrites the latest datapoints and assetstatus rows it owns once they are
-# older than REASSERT_AFTER (seconds), checking every REASSERT_INTERVAL. Both
-# must stay far below the shortest dropAfter an app gives those tables (the
-# core template uses 3 months).
+# the latest row of an entity included, so a resolved datapoint or an asset
+# status that never changes ages out of its table and the board loses it. The
+# core rewrites the latest resolved_datapoints and asset_status rows it owns
+# once they are older than REASSERT_AFTER (seconds), checking every
+# REASSERT_INTERVAL. Both must stay far below the shortest dropAfter an app
+# gives those tables (the core template uses 3 months).
 REASSERT_AFTER = 7 * 24 * 3600
 REASSERT_INTERVAL = 6 * 3600
 
@@ -88,13 +89,35 @@ REFRESH_RETRY_DELAY = 2.0
 REFRESH_IN_PROGRESS = "URI_REFRESH_IN_PROGRESS"
 
 # The most rows one read returns (the SDK's getHistory limit for a table).
-# The core reads at most this many of a gateway's assets, catalog rows and
-# datapoint settings at startup, and says so when it hits the limit.
+# The core says so when a read hits the limit, since the rows beyond it are
+# not read.
 READ_LIMIT = 10000
 
-# How long a restarted asset task waits for the task it replaces to close its
-# session (seconds).
+# Ids per read with the IN operator (the assets of a set of connections, the
+# datapoint rows of a set of assets).
+IN_CHUNK = 100
+
+# How long a restarted connection task waits for the task it replaces to close
+# its session (seconds).
 TASK_STOP_TIMEOUT = 10
+
+# How long the core waits before it applies the configuration again after a
+# pass failed (a read refused while the link is down), in seconds.
+RECONCILE_RETRY = 15
+
+# The board-written tables of the asset model the core follows, with the
+# columns that key their rows (maintainLatestFlagFor).
+FOLLOWED_KEYS = {
+    "asset_types": ("asset_type_id",),
+    "asset_type_datapoints": ("asset_type_id", "datapoint_id"),
+    "connections": ("connection_id",),
+    "asset_instances": ("asset_id",),
+    "asset_datapoints": ("asset_id", "datapoint_id"),
+}
+
+# The tables the core writes besides measurements and gateway_registry.
+RESOLVED = "resolved_datapoints"
+STATUS = "asset_status"
 
 
 def _now():
@@ -127,11 +150,11 @@ def _epoch_seconds(value):
     return _epoch_seconds(moment)
 
 
-def _collect_interval(asset):
-    """The asset's ``collect_interval`` in whole seconds, at least 1. A
+def _collect_interval(connection):
+    """The connection's ``collect_interval`` in whole seconds, at least 1. A
     missing or unreadable value means 1."""
     try:
-        return max(int(float(asset.get("collect_interval") or 1)), 1)
+        return max(int(float(connection.get("collect_interval") or 1)), 1)
     except (TypeError, ValueError, OverflowError):
         return 1
 
@@ -142,7 +165,7 @@ def _tolerate_unencodable_output(streams=None):
     The core and its adapters print device-derived text (an exception quoting
     a payload, a datapoint name). In the app image stdout is strict UTF-8, so
     printing a lone surrogate raises UnicodeEncodeError — inside the very
-    handler that reports a failed asset, which then ends the asset's task.
+    handler that reports a failed connection, which then ends its task.
     ``backslashreplace`` prints such a character as ``\\ud800`` instead.
     ``Collector.run`` is the app's main function, so the process is the
     core's to configure.
@@ -200,6 +223,54 @@ def _transform_lists(mapping):
     return lists
 
 
+def _strip(row):
+    """``row`` without the columns the platform stamps onto rows it returns."""
+    return {key: value for key, value in row.items() if key not in PLATFORM_COLUMNS}
+
+
+def _enabled(row):
+    """Null-safe pause switch: only an explicit false pauses, so rows and
+    board forms that omit the column keep running."""
+    return row.get("enabled") is not False
+
+
+def _label(connection, connection_id=None):
+    """A connection's name for log lines and toasts, its id without one."""
+    return (connection or {}).get("name") or connection_id or (connection or {}).get("connection_id")
+
+
+def _norm(value):
+    """A value in a form that compares equal however the platform returned
+    it: numeric columns may come back as float or text, JSON columns as an
+    object or as JSON text."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, dict):
+        return {str(key): _norm(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_norm(item) for item in value]
+    if isinstance(value, str):
+        text = value.strip()
+        if text[:1] in ("{", "["):
+            try:
+                return _norm(json.loads(text))
+            except ValueError:
+                pass
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return str(value)
+
+
+def _same_row(a, b):
+    """Whether two rows of a table hold the same values, platform columns
+    aside. A column one row leaves out counts as null."""
+    if a is None or b is None:
+        return a is b
+    keys = (set(a) | set(b)) - set(PLATFORM_COLUMNS)
+    return all(_norm(a.get(key)) == _norm(b.get(key)) for key in keys)
+
+
 class Collector:
     def __init__(
         self,
@@ -246,22 +317,58 @@ class Collector:
         self._default_store_data = store_data
         self.store_data = store_data
         self.ironflock = None
-        self.store = None
         # This gateway's row of gateway_settings in force ({} until the board
         # writes one).
         self.settings: dict = {}
-        # The datapoints catalog the core writes (through the store), read at
-        # startup. Shared with the store, which keeps it current.
-        self.datapoints: list[dict] = []
-        # The user's per-datapoint switches from datapoint_settings, keyed
-        # (asset_name, datapoint_id): enabled, change_detection and the demo
-        # tuning. Read per publish to gate writes and shape demo values.
-        self.datapoint_settings: dict[tuple, dict] = {}
-        self.asset_tasks: dict[str, asyncio.Task] = {}
-        self._asset_status: dict[str, str] = {}
-        # Last value published per (asset_name, datapoint_id) for change
+
+        # The followed tables of the asset model, latest row per entity.
+        # Connections, assets and types are kept for the whole project (the
+        # subscriptions deliver them all, and a connection or an asset can
+        # move to this gateway); datapoint rows only of the assets this
+        # gateway serves.
+        self.connections: dict[str, dict] = {}
+        self.asset_instances: dict[str, dict] = {}
+        self.asset_types: dict[str, dict] = {}
+        self.asset_type_datapoints: dict[str, dict[str, dict]] = {}
+        self.asset_datapoints: dict[str, dict[str, dict]] = {}
+        # The resolved datapoint list in force per asset this gateway serves:
+        # asset_id -> {datapoint_id: row as written to resolved_datapoints}.
+        # Read from this gateway's own rows at startup, then kept by resolving.
+        self.resolved: dict[str, dict[str, dict]] = {}
+        # One collection task per running connection, and the connections
+        # row each task was started with (a newer row restarts the task).
+        self.connection_tasks: dict[str, asyncio.Task] = {}
+        self._task_rows: dict[str, dict] = {}
+        # The last asset_status row per asset (without tsp), and what the
+        # resolver last said about the asset's list.
+        self._status: dict[str, dict] = {}
+        self._resolve_detail: dict[str, str] = {}
+        # (table, key) -> epoch seconds of the last write of a row the
+        # gateway owns, for the keep-alive (REASSERT_AFTER).
+        self._written_at: dict[tuple, float] = {}
+        # Last value published per (asset_id, datapoint_id) for change
         # detection; only populated for change-detection datapoints.
         self._last_values: dict[tuple, object] = {}
+        # Bookkeeping of the reads beyond the startup read: the connections
+        # whose assets were read, the asset ids read by id, and the assets
+        # whose asset_datapoints rows are kept (followed) and were read
+        # (loaded).
+        self._assets_read: set = set()
+        self._looked_up: set = set()
+        self._dp_followed: set = set()
+        self._dp_loaded: set = set()
+        # Connections reported down (one toast per outage), and assets that
+        # went offline on their own (an exception as their value).
+        self._connections_down: set = set()
+        self._offline_by_asset: set = set()
+        # Applying the configuration (see reconcile): one pass at a time;
+        # a row applied meanwhile asks for another pass.
+        self._reconcile_lock = asyncio.Lock()
+        self._dirty = False
+        self._ready = False
+        self._reconciler = None
+        self._reconcile_failed = False
+
         # Bounded FIFO of (table, payload) writes that could not be sent while
         # the cloud link was down; drained in order on reconnect.
         self._buffer = deque(maxlen=DEFAULT_BUFFER_SIZE)
@@ -276,23 +383,14 @@ class Collector:
         # bounded buffer dropped (oldest-first) while the link was down.
         self._link_down = False
         self._dropped_rows = 0
-        # Last write per asset of its assetstatus row: (monotonic time, the
-        # row's status and detail), so the keep-alive can rewrite it before
-        # retention drops it.
-        self._status_written: dict[str, tuple] = {}
         # (asset, table, repairs) -> monotonic time of its last report.
         self._repair_reported: dict[tuple, float] = {}
-        # Incomplete asset rows (no name or no gateway) already reported.
-        self._incomplete_reported: set = set()
         # Overridable per instance (tests, apps with an unusually short
         # dropAfter); see REASSERT_AFTER.
         self.reassert_after = REASSERT_AFTER
         # (table, entity key) -> tsp (epoch seconds) of the last config row
         # applied, so an older or repeated row is not applied again.
         self._applied_tsp: dict[tuple, float] = {}
-        # One lock per asset name: configuring an asset awaits discovery, and
-        # two rows of the same asset must not be applied out of order.
-        self._asset_locks: dict[str, asyncio.Lock] = {}
         # Transform refreshes (see request_refresh): per transform its
         # bookkeeping, per table whether a refresh of its list runs and
         # whether another was requested meanwhile, and the background tasks,
@@ -386,8 +484,8 @@ class Collector:
         return True
 
     def _is_own(self, row):
-        """Whether a row of a per-gateway table (gateway_settings, assets,
-        datapoints, datapoint_settings) belongs to this gateway."""
+        """Whether a row with a gateway_id (gateway_settings, connections, the
+        rows the gateway wrote) names this gateway."""
         gateway_id = row.get("gateway_id")
         try:
             return gateway_id is not None and int(gateway_id) == self.device_key
@@ -399,8 +497,6 @@ class Collector:
     def _apply_settings_row(self, row):
         value = row.get("store_data")
         self.store_data = self._default_store_data if value is None else bool(value)
-        if self.store is not None:
-            self.store.store_data = self.store_data
         self._apply_buffer_size(row.get("buffer_size"))
 
     def _apply_buffer_size(self, value):
@@ -621,373 +717,711 @@ class Collector:
         await self.ironflock.append_to_table("gateway_registry", payload)
         self.request_refresh("gateway_registry")
 
-    # ------------------------------------------------------------------ status
+    # ------------------------------------------------------------------ reads
 
-    async def set_asset_status(self, asset, status, detail=""):
-        """Record an asset state transition (online | offline | paused).
-
-        Appends to ``assetstatus`` only when the status actually changes, so
-        the table is a transition log (latest row = current state). Returns
-        ``True`` when the status changed (a row was written), ``False`` when it
-        was already in this state — callers gate transition-only side effects
-        (e.g. reporting an error toast on the first offline) on this."""
-        asset_name = asset["asset_name"]
-        if self._asset_status.get(asset_name) == status:
-            return False
-        self._asset_status[asset_name] = status
-        row = {
-            "tsp": _now(),
-            "asset_name": asset_name,
-            "gateway_id": self.device_key,
-            "status": status,
-            "detail": str(detail)[:500],
-            "deleted": False,
-        }
-        print("asset status:", row)
-        self._status_written[asset_name] = (time.monotonic(), status, row["detail"])
-        await self._send("assetstatus", row)
-        return True
-
-    async def clear_asset_status(self, asset):
-        """Soft-delete the status stream of a removed asset."""
-        asset_name = asset["asset_name"]
-        self._asset_status.pop(asset_name, None)
-        self._status_written.pop(asset_name, None)
-        row = {
-            "tsp": _now(),
-            "asset_name": asset_name,
-            "gateway_id": self.device_key,
-            "status": "offline",
-            "detail": "asset deleted",
-            "deleted": True,
-        }
-        await self._send("assetstatus", row)
-
-    # ------------------------------------------------------------------ config
-
-    @staticmethod
-    def _is_enabled(asset):
-        # Null-safe pause switch: only an explicit false pauses the asset, so
-        # rows without the column (and board forms that omit it) keep running.
-        return asset.get("enabled") is not False
-
-    async def configure_asset(self, asset, assets):
-        """(Re)configure one asset row: start or stop its collection task
-        according to ``enabled``.
-
-        The datapoints are resolved by the task (``_datapoints_provider``), not
-        here: a discovery that fails (a device unreachable at startup, an
-        invalid spec) is then retried every interval and marks the asset
-        offline like any other failure, and a slow discovery does not hold up
-        the other assets or the startup."""
-        assets[:] = [a for a in assets if a["asset_name"] != asset["asset_name"]]
-        assets.append(asset)
-
-        if not self._is_enabled(asset):
-            print(f"Asset {asset['asset_name']} is paused")
-            self.stop_asset_task(asset["asset_name"])
-            await self.set_asset_status(asset, "paused")
-            return
-
-        asset.pop("datapoint_list", None)
-        self.start_asset_task(asset)
-
-    async def load_asset_configs(self):
-        """Follow the assets table: subscribe, then read the current rows and
-        configure this gateway's assets.
-
-        Subscribing first means no row saved during the read is lost; each row
-        goes through :meth:`_apply_asset_row`, which applies only rows newer
-        than the one in force. A row whose ``deleted`` is NULL is a live asset
-        (board forms and older rows leave the flag out).
-
-        The core never writes ``assets`` (the board and the AI assistant do).
-        An incomplete row, without a name or a gateway, is skipped and
-        reported once (:meth:`_skip_incomplete_asset`); the user deletes it on
-        the board. For an asset deleted while the gateway was not running, the
-        catalog rows still in force are soft-deleted here."""
-        configured_assets = []
-        await self.ironflock.subscribe_to_table(
-            "assets", self._handle_asset_update(configured_assets)
-        )
-        rows = await self._read_own("assets")
-        rows += await self._read_without_gateway("assets")
-        live = [row for row in rows if not row.get("deleted")]
-        own = [row for row in live if self._is_own(row)]
-        if not own:
-            print(
-                "No assets found in the assets table. Please add asset configurations first."
-            )
-            await self.report_error(
-                "no assets found in the assets table",
-                level="info",
-                user_message="No assets configured yet — add an asset configuration to start collecting.",
-            )
-        print(f"Loaded {len(own)} asset(s) from assets table")
-
-        for asset in live:
-            if await self._skip_incomplete_asset(asset):
-                continue
-            if self._is_own(asset):
-                await self._apply_asset_row(asset, configured_assets)
-
-        for asset in rows:
-            name = (asset.get("asset_name") or "").strip()
-            if not (asset.get("deleted") and name and self._is_own(asset)):
-                continue
-            # Under the asset's lock and only when newer: a row the
-            # subscription applied meanwhile (the asset created again) wins.
-            async with self._asset_lock(name):
-                if self._is_newer("assets", name, asset):
-                    await self._delete_catalog(name)
-
-        return configured_assets
-
-    async def _read_own(self, table):
-        """The current rows of this gateway in ``table`` (latest marker and a
-        gateway_id filter), at most READ_LIMIT; hitting the limit is
-        printed, since the rows beyond it are not read."""
+    async def _read(self, table, filters):
+        """The current rows of ``table`` that match ``filters`` (the latest
+        marker is added), at most READ_LIMIT; hitting the limit is printed,
+        since the rows beyond it are not read."""
         rows = await self.ironflock.getHistory(
-            table,
-            {
-                "limit": READ_LIMIT,
-                "filterAnd": [
-                    LATEST,
-                    {"column": "gateway_id", "operator": "=", "value": self.device_key},
-                ],
-            },
+            table, {"limit": READ_LIMIT, "filterAnd": [LATEST, *filters]}
         )
         rows = list(rows or [])
         if len(rows) >= READ_LIMIT:
             print(f"read {len(rows)} rows of {table}, the most one read returns; the rest are not loaded")
         return rows
 
-    async def _read_without_gateway(self, table):
-        """The current rows of ``table`` without a gateway_id, so incomplete
-        asset rows are reported at startup. Best effort: a data backend that
-        refuses the read gives []."""
-        try:
-            rows = await self.ironflock.getHistory(
-                table,
+    async def _read_own(self, table):
+        """The current rows of ``table`` that name this gateway."""
+        return await self._read(
+            table, [{"column": "gateway_id", "operator": "=", "value": self.device_key}]
+        )
+
+    async def _read_in(self, table, column, values):
+        """The current rows of ``table`` whose ``column`` is one of
+        ``values``, read IN_CHUNK values at a time."""
+        values = sorted(values, key=str)
+        rows = []
+        for i in range(0, len(values), IN_CHUNK):
+            rows += await self._read(
+                table, [{"column": column, "operator": "IN", "value": values[i : i + IN_CHUNK]}]
+            )
+        return rows
+
+    async def load_own_rows(self):
+        """Read this gateway's latest rows of ``resolved_datapoints`` and
+        ``asset_status``, so an unchanged list or state is not written again
+        after a restart, and an asset deleted while the gateway was down gets
+        its deleted rows. The gateway is the only writer of its rows, so the
+        tables are read once and not followed."""
+        for row in await self._read_own(RESOLVED):
+            asset_id, datapoint_id = row.get("asset_id"), row.get("datapoint_id")
+            if not asset_id or not datapoint_id or is_deleted(row):
+                continue
+            self.resolved.setdefault(asset_id, {})[datapoint_id] = _strip(row)
+            self._mark_written(RESOLVED, (asset_id, datapoint_id), row.get("tsp"))
+        for row in await self._read_own(STATUS):
+            asset_id = row.get("asset_id")
+            if not asset_id or is_deleted(row):
+                continue
+            self._status[asset_id] = _strip(row)
+            self._mark_written(STATUS, asset_id, row.get("tsp"))
+        print(f"Loaded {sum(map(len, self.resolved.values()))} resolved datapoint(s) "
+              f"and {len(self._status)} asset status row(s) of this gateway")
+
+    def _mark_written(self, table, key, tsp=None):
+        """Record when a row the gateway owns was written, for the
+        keep-alive: at ``tsp``, or now. A row read without a tsp counts as
+        written now, so it is rewritten one ``reassert_after`` later."""
+        when = time.time() if tsp is None else _epoch_seconds(tsp)
+        if when is not None:
+            self._written_at[(table, key)] = when
+
+    # ----------------------------------------------------- following the model
+
+    async def follow_asset_model(self):
+        """Follow the board-written tables of the asset model: subscribe to
+        all five first, then read the current rows of ``asset_types``,
+        ``asset_type_datapoints`` and this gateway's ``connections``.
+
+        The assets on this gateway's connections and the datapoint rows of
+        those assets are read by :meth:`reconcile`, and again for every
+        connection or asset that becomes this gateway's later; the
+        subscriptions are active by then, so no row is lost in between."""
+        for table in FOLLOWED_KEYS:
+            await self.ironflock.subscribe_to_table(table, self._handle_row(table))
+        for table in ("asset_types", "asset_type_datapoints"):
+            for row in await self._read(table, []):
+                self._apply_row(table, row)
+        for row in await self._read_own("connections"):
+            self._apply_row("connections", row)
+        own = [cid for cid, row in self.connections.items() if self._is_own(row)]
+        print(f"Loaded {len(own)} connection(s) and {len(self.asset_types)} asset type(s)")
+
+    def _handle_row(self, table):
+        async def handler(*args, **kwargs):
+            row = args[0] if args else {}
+            if self._apply_row(table, row):
+                self._request_reconcile()
+
+        return handler
+
+    def _on_own_connection(self, asset):
+        connection = self.connections.get((asset or {}).get("connection_id"))
+        return connection is not None and self._is_own(connection)
+
+    def _apply_row(self, table, row):
+        """Take one row of a followed table if it is newer, by its tsp, than
+        the row in force for its entity. Rows without their key are skipped.
+        ``asset_datapoints`` rows are kept only for the assets this gateway
+        serves (the others are read when an asset becomes this gateway's).
+
+        Requests a refresh of the transforms over ``table`` when the row
+        concerns this gateway. Returns whether it does, so the caller applies
+        the configuration again."""
+        if not isinstance(row, dict):
+            return False
+        key = tuple(row.get(column) for column in FOLLOWED_KEYS[table])
+        if any(value in (None, "") for value in key):
+            return False
+        key = key[0] if len(key) == 1 else key
+        if table == "asset_datapoints" and key[0] not in self._dp_followed:
+            return False
+        if not self._is_newer(table, key, row):
+            return False
+        if table == "connections":
+            previous = self.connections.get(key)
+            self.connections[key] = row
+            concerns = self._is_own(row) or (previous is not None and self._is_own(previous))
+        elif table == "asset_instances":
+            previous = self.asset_instances.get(key)
+            self.asset_instances[key] = row
+            concerns = self._on_own_connection(row) or self._on_own_connection(previous)
+        elif table == "asset_types":
+            self.asset_types[key] = row
+            concerns = True
+        elif table == "asset_type_datapoints":
+            self.asset_type_datapoints.setdefault(key[0], {})[key[1]] = row
+            concerns = True
+        else:
+            self.asset_datapoints.setdefault(key[0], {})[key[1]] = row
+            concerns = True
+        if concerns:
+            self.request_refresh(table)
+        return concerns
+
+    # --------------------------------------------------- applying the model
+
+    def _request_reconcile(self):
+        """Apply the configuration again, in the background. Requests made
+        while a pass runs make one more pass."""
+        self._dirty = True
+        if not self._ready:
+            return
+        if self._reconciler is None or self._reconciler.done():
+            self._reconciler = asyncio.ensure_future(self._reconcile_loop())
+
+    async def _reconcile_loop(self):
+        while self._dirty:
+            try:
+                await self.reconcile()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                print(f"applying the configuration failed, retrying in {RECONCILE_RETRY}s: {e}")
+                traceback.print_exc()
+                if not self._reconcile_failed:
+                    self._reconcile_failed = True
+                    await self.report_exception(
+                        e,
+                        level="warn",
+                        fallback_user_message=(
+                            "The gateway could not apply the latest configuration; it keeps trying."
+                        ),
+                    )
+                self._dirty = True
+                await asyncio.sleep(RECONCILE_RETRY)
+            else:
+                self._reconcile_failed = False
+
+    def _served_ids(self):
+        """The assets this gateway holds a list or a state for."""
+        return set(self.resolved) | set(self._status)
+
+    def _owned_ids(self):
+        """The assets on this gateway's connections (deleted connections
+        included), from the rows in force."""
+        return {
+            asset_id
+            for asset_id, asset in self.asset_instances.items()
+            if not is_deleted(asset) and self._on_own_connection(asset)
+        }
+
+    def _owns(self, asset_id):
+        """Whether the asset is on one of this gateway's connections and its
+        datapoint rows were read, by the rows in force at this moment."""
+        asset = self.asset_instances.get(asset_id)
+        return (
+            asset is not None
+            and asset_id in self._dp_loaded
+            and not is_deleted(asset)
+            and self._on_own_connection(asset)
+        )
+
+    async def reconcile(self):
+        """Apply the rows in force: one pass, idempotent.
+
+        1. Read what this gateway does not know yet: the assets of a
+           connection that became its own, the asset rows behind the rows it
+           wrote, and the ``asset_datapoints`` rows of an asset it now serves.
+        2. Release the assets it no longer serves: a deleted asset, or one
+           without a connection, gets ``deleted: true`` on its resolved rows
+           and a final status row; an asset that moved to another gateway's
+           connection is dropped without a write (that gateway takes over).
+        3. Resolve every served asset and write the resolved rows that
+           changed (``deleted: true`` for a datapoint that left the list).
+        4. Write the asset states that follow from the rows: offline when the
+           connection was deleted, paused when the connection or the asset is
+           paused, and the row again when the name, the connection or the
+           resolver's message changed.
+        5. Start, restart (newer connection row) or stop the collection task
+           of each connection.
+        """
+        async with self._reconcile_lock:
+            self._dirty = False
+            await self._load_missing_rows()
+            own = {cid: row for cid, row in list(self.connections.items()) if self._is_own(row)}
+            owned = {
+                asset_id: self.asset_instances[asset_id]
+                for asset_id in sorted(self._owned_ids() & self._dp_loaded, key=str)
+            }
+            for asset_id in sorted(self._served_ids() - set(owned), key=str):
+                await self._release_asset(asset_id, own)
+            for asset_id, asset in owned.items():
+                await self._resolve_asset(asset_id, asset)
+            for asset_id, asset in owned.items():
+                await self._sync_status(asset_id, asset, own[asset["connection_id"]])
+            self._sync_tasks(own, owned)
+
+    async def _load_missing_rows(self):
+        """Step 1 of :meth:`reconcile`, repeated until nothing is missing
+        (rows read here can make more connections and assets this
+        gateway's)."""
+        while True:
+            own_ids = {cid for cid, row in self.connections.items() if self._is_own(row)}
+            self._assets_read &= own_ids
+            new_connections = own_ids - self._assets_read
+            unknown = {
+                asset_id for asset_id in self._served_ids() if asset_id not in self.asset_instances
+            } - self._looked_up
+            owned = self._owned_ids()
+            for asset_id in self._dp_followed - owned:
+                self._unfollow_datapoints(asset_id)
+            new_assets = owned - self._dp_loaded
+            if not (new_connections or unknown or new_assets):
+                return
+            if new_connections:
+                for row in await self._read_in("asset_instances", "connection_id", new_connections):
+                    self._apply_row("asset_instances", row)
+                self._assets_read |= new_connections
+            if unknown:
+                for row in await self._read_in("asset_instances", "asset_id", unknown):
+                    self._apply_row("asset_instances", row)
+                self._looked_up |= unknown
+            if new_assets:
+                # Followed before the read, so a row delivered meanwhile is kept.
+                self._dp_followed |= new_assets
+                for row in await self._read_in("asset_datapoints", "asset_id", new_assets):
+                    self._apply_row("asset_datapoints", row)
+                self._dp_loaded |= new_assets
+
+    def _unfollow_datapoints(self, asset_id):
+        """Stop keeping an asset's ``asset_datapoints`` rows; they are read
+        again if the asset comes back."""
+        self._dp_followed.discard(asset_id)
+        self._dp_loaded.discard(asset_id)
+        for datapoint_id in self.asset_datapoints.pop(asset_id, {}):
+            self._applied_tsp.pop(("asset_datapoints", (asset_id, datapoint_id)), None)
+
+    async def _release_asset(self, asset_id, own):
+        asset = self.asset_instances.get(asset_id)
+        connection_id = (asset or {}).get("connection_id")
+        if asset is not None and is_deleted(asset) and (not connection_id or connection_id in own):
+            await self._retire(asset_id, "The asset was deleted.")
+        elif asset is not None and not is_deleted(asset) and not connection_id:
+            await self._retire(asset_id, "The asset has no connection.")
+        elif asset is not None and connection_id in own:
+            return  # its datapoint rows are still being read
+        else:
+            print(f"asset {asset_id} is not on a connection of this gateway any more")
+            self._forget(asset_id)
+
+    async def _retire(self, asset_id, detail):
+        """Write ``deleted: true`` on every resolved row of the asset and a
+        final status row, then forget it."""
+        stamp = _now()
+        for row in list(self.resolved.get(asset_id, {}).values()):
+            await self._send(RESOLVED, {**row, "deleted": True, "tsp": stamp})
+        last = self._status.get(asset_id)
+        if last is not None:
+            asset = self.asset_instances.get(asset_id) or {}
+            await self._send(
+                STATUS,
                 {
-                    "limit": 100,
-                    "filterAnd": [
-                        LATEST,
-                        {"column": "gateway_id", "operator": "IS NULL"},
-                    ],
+                    **last,
+                    "asset_name": asset.get("name", last.get("asset_name")),
+                    "status": "offline",
+                    "detail": detail,
+                    "deleted": True,
+                    "tsp": stamp,
                 },
             )
-        except Exception as e:
-            print(f"could not read the {table} rows without a gateway: {e}")
-            return []
-        return [row for row in rows or [] if row.get("gateway_id") is None]
+        print(f"asset {asset_id} released: {detail}")
+        self._forget(asset_id)
 
-    async def _skip_incomplete_asset(self, asset):
-        """Whether ``asset`` is an incomplete row to skip: no ``gateway_id``,
-        or this gateway's row without an ``asset_name``. Each one is reported
-        once (warn); rows of other gateways are theirs to report. Deleted rows
-        are never reported."""
-        name = (asset.get("asset_name") or "").strip()
-        gateway_id = asset.get("gateway_id")
-        if gateway_id is not None and name:
-            return False
-        if gateway_id is not None and not self._is_own(asset):
-            return True
-        if asset.get("deleted"):
-            return True
-        key = (str(gateway_id), name)
-        if key in self._incomplete_reported:
-            return True
-        self._incomplete_reported.add(key)
-        await self.report_error(
-            f"skipped incomplete asset row (asset_name={name!r}, gateway_id={gateway_id!r})",
-            level="warn",
-            user_message=(
-                f"An asset configuration{f' ({name!r})' if name else ''} is incomplete: "
-                f"it has no {'gateway' if gateway_id is None else 'name'}, so it is not "
-                "collected. Complete it or delete it on the board."
-            ),
-        )
-        return True
+    def _forget(self, asset_id):
+        """Drop everything this gateway holds about an asset, without a
+        write."""
+        self.resolved.pop(asset_id, None)
+        self._status.pop(asset_id, None)
+        self._resolve_detail.pop(asset_id, None)
+        self._offline_by_asset.discard(asset_id)
+        for key in list(self._written_at):
+            table, entity = key
+            if entity == asset_id or (table == RESOLVED and entity[0] == asset_id):
+                del self._written_at[key]
+        for key in [key for key in self._last_values if key[0] == asset_id]:
+            del self._last_values[key]
+        self._unfollow_datapoints(asset_id)
 
-    def _asset_lock(self, asset_name):
-        lock = self._asset_locks.get(asset_name)
-        if lock is None:
-            lock = self._asset_locks[asset_name] = asyncio.Lock()
-        return lock
+    # ------------------------------------------------------------- resolving
 
-    async def _apply_asset_row(self, asset, assets):
-        """Apply one of this gateway's asset rows if it is newer than the row
-        in force: configure the asset, or stop it when the row deletes it.
+    async def _resolve_asset(self, asset_id, asset):
+        """Resolve one asset's list and write the rows that changed.
 
-        Rows of one asset are applied one at a time, in the order they win the
-        lock, and an older row that waited behind a newer one is dropped, so a
-        stale row can never override a later edit.
-        A deleting row also soft-deletes the asset's catalog rows and its
-        status. An applied row requests a refresh of the transforms over
-        ``assets``. Returns whether the row was applied; never raises."""
-        asset_name = asset.get("asset_name")
-        if not asset_name:
-            return False
-        async with self._asset_lock(asset_name):
-            if not self._is_newer("assets", asset_name, asset):
-                return False
-            if asset.get("deleted"):
-                assets[:] = [a for a in assets if a["asset_name"] != asset_name]
-                self.stop_asset_task(asset_name)
-                self._clear_datapoint_values(asset_name)
-                try:
-                    await self.clear_asset_status(asset)
-                except Exception as e:
-                    print(f"Failed to clear status of {asset_name}: {e}")
-                await self._delete_catalog(asset_name)
-                self.request_refresh("assets")
-                return True
-            print(f"Configuring asset: {asset_name}")
-            try:
-                await self.configure_asset(asset, assets)
-            except Exception as e:
-                print(f"Error configuring asset {asset_name}: {e}")
-                traceback.print_exc()
-                await self.report_exception(
-                    e,
-                    asset_name=asset_name,
-                    fallback_user_message=f"'{asset_name}' has an invalid configuration.",
-                )
-            self.request_refresh("assets")
-            return True
-
-    async def _delete_catalog(self, asset_name):
-        """Soft-delete a deleted asset's ``datapoints`` rows. The core is the
-        catalog's only writer; with ``store_data`` False nothing is written,
-        as for every catalog write. Never raises."""
-        if self.store is None:
-            return
+        When the resolver cannot build the list, the last list stays in use
+        and its message goes to ``asset_status.resolve_detail``. A datapoint
+        whose row changed starts a new change-detection baseline."""
         try:
-            await self.store.prune(asset_name, [])
+            result = resolver.resolve(
+                asset,
+                self.asset_datapoints.get(asset_id, {}),
+                types=self.asset_types,
+                type_datapoints=self.asset_type_datapoints,
+                discovered=None,
+            )
         except Exception as e:
-            print(f"Failed to delete the datapoints of {asset_name}: {e}")
+            traceback.print_exc()
+            result = resolver.Resolution(None, f"The datapoint list could not be built: {e}")
+        self._resolve_detail[asset_id] = str(result.detail or "")
+        current = self.resolved.setdefault(asset_id, {})
+        if result.datapoints is None:
+            return
+        listed = {}
+        changed = []
+        for datapoint_id, row in result.datapoints.items():
+            full = {
+                **row,
+                "asset_id": asset_id,
+                "datapoint_id": datapoint_id,
+                "gateway_id": self.device_key,
+                "connection_id": asset.get("connection_id"),
+                "deleted": False,
+            }
+            # Repaired before the comparison, so a repaired row matches its
+            # stored copy next time instead of being written on every pass.
+            full, problems = storable(full)
+            if problems:
+                await self._report_repair(RESOLVED, full, problems)
+            previous = current.get(datapoint_id)
+            if _same_row(previous, full):
+                listed[datapoint_id] = previous
+            else:
+                listed[datapoint_id] = full
+                changed.append(full)
+        gone = [row for datapoint_id, row in current.items() if datapoint_id not in listed]
+        # The new list is in force before the writes, which may yield.
+        self.resolved[asset_id] = listed
+        if not (changed or gone):
+            return
+        stamp = _now()
+        for row in changed:
+            self._last_values.pop((asset_id, row["datapoint_id"]), None)
+            self._mark_written(RESOLVED, (asset_id, row["datapoint_id"]))
+            await self._send(RESOLVED, {**row, "tsp": stamp})
+        for row in gone:
+            self._last_values.pop((asset_id, row["datapoint_id"]), None)
+            self._written_at.pop((RESOLVED, (asset_id, row["datapoint_id"])), None)
+            await self._send(RESOLVED, {**row, "deleted": True, "tsp": stamp})
+        print(f"asset {asset_id}: {len(changed)} resolved datapoint(s) written, {len(gone)} removed")
 
-    def _handle_asset_update(self, assets):
-        async def handler(*args, **kwargs):
-            asset = args[0] if args else {}
-            if await self._skip_incomplete_asset(asset):
-                return
-            if not self._is_own(asset):
-                return
-            await self._apply_asset_row(asset, assets)
+    # ------------------------------------------------------------------ status
 
-        return handler
-
-    async def load_datapoints(self):
-        """Read this gateway's current ``datapoints`` catalog rows.
-
-        The core is the catalog's only writer, so the table is read once at
-        startup and not followed: the store keeps the returned list current
-        as it writes. The returned list object is shared with the store."""
-        datapoints: list[dict] = []
-        for row in await self._read_own("datapoints"):
-            self._apply_datapoint_row(datapoints, row)
-
-        if datapoints:
-            print(f"Loaded {len(datapoints)} datapoint(s) from datapoints table")
+    async def _sync_status(self, asset_id, asset, connection):
+        if is_deleted(connection):
+            await self._set_status(asset_id, "offline", "The connection was deleted.")
+        elif not _enabled(connection) or not _enabled(asset):
+            await self._set_status(asset_id, "paused")
         else:
-            print("No datapoints found in the datapoints table.")
+            await self._set_status(asset_id)
 
-        return datapoints
+    async def _set_status(self, asset_id, status=None, detail=""):
+        """Write the asset's ``asset_status`` row when its status changes, or
+        when its name, its connection or the resolver's message changed
+        (then with the status and detail in force). ``status`` None keeps the
+        status in force. Returns True when the status changed, so a caller
+        reports a transition once.
 
-    def _apply_datapoint_row(self, datapoints, row):
-        """Put one of this gateway's catalog rows into ``datapoints`` if it is
-        newer than the row in force; a deleted row (``deleted`` true) removes
-        the datapoint, a NULL flag keeps it. Returns whether it was applied."""
-        if not self._is_own(row):
+        Writes nothing for an asset this gateway does not serve at this
+        moment, so a reading that ends after the asset moved away writes no
+        state for it."""
+        if not self._owns(asset_id):
             return False
-        asset_name, datapoint_id = row.get("asset_name"), row.get("datapoint_id")
-        if not self._is_newer("datapoints", (asset_name, datapoint_id), row):
-            return False
-        datapoints[:] = [
-            dp
-            for dp in datapoints
-            if dp.get("datapoint_id") != datapoint_id or dp.get("asset_name") != asset_name
-        ]
-        if not row.get("deleted"):
-            datapoints.append(row)
-        return True
-
-    # ----------------------------------------------------- datapoint settings
-
-    async def load_datapoint_settings(self):
-        """Follow ``datapoint_settings``: subscribe, then read this gateway's
-        current rows into ``self.datapoint_settings``.
-
-        The board and the AI assistant write these rows (the user's
-        per-datapoint switches); each goes through
-        :meth:`_apply_datapoint_settings_row`, which applies only rows newer
-        than the one in force."""
-        await self.ironflock.subscribe_to_table(
-            "datapoint_settings", self._handle_datapoint_settings_update()
-        )
-        for row in await self._read_own("datapoint_settings"):
-            self._apply_datapoint_settings_row(row)
-        print(f"Loaded {len(self.datapoint_settings)} datapoint setting(s)")
-        return self.datapoint_settings
-
-    def _apply_datapoint_settings_row(self, row):
-        """Take one of this gateway's ``datapoint_settings`` rows if it is
-        newer than the row in force for its datapoint. The next reading of the
-        datapoint is a new change-detection baseline. Requests a refresh of
-        the transforms over the table. Returns whether it was applied."""
-        if not self._is_own(row):
-            return False
-        key = (row.get("asset_name"), row.get("datapoint_id"))
-        if not key[0] or not key[1]:
-            return False
-        if not self._is_newer("datapoint_settings", key, row):
-            return False
-        self.datapoint_settings[key] = row
-        self._last_values.pop(key, None)
-        self.request_refresh("datapoint_settings")
-        return True
-
-    def _handle_datapoint_settings_update(self):
-        def handler(*args, **kwargs):
-            row = args[0] if args else {}
-            if self._apply_datapoint_settings_row(row):
-                print("Datapoint settings updated:", row)
-
-        return handler
+        asset = self.asset_instances[asset_id]
+        last = self._status.get(asset_id)
+        resolve_detail = self._resolve_detail.get(asset_id, "")
+        if status is None:
+            if last is None:
+                if not resolve_detail:
+                    return False
+                status = "offline"
+            else:
+                status, detail = last.get("status"), last.get("detail") or ""
+        changed = last is None or last.get("status") != status
+        row = {
+            "asset_id": asset_id,
+            "asset_name": asset.get("name"),
+            "gateway_id": self.device_key,
+            "connection_id": asset.get("connection_id"),
+            "status": status,
+            "detail": str(detail or "")[:500],
+            "resolve_detail": str(resolve_detail)[:500],
+            "deleted": False,
+        }
+        if not changed:
+            if all(
+                _norm(last.get(column)) == _norm(row[column])
+                for column in ("asset_name", "connection_id", "resolve_detail")
+            ):
+                return False
+            row["detail"] = last.get("detail") or ""
+        self._status[asset_id] = row
+        self._mark_written(STATUS, asset_id)
+        print("asset status:", row)
+        await self._send(STATUS, {**row, "tsp": _now()})
+        return changed
 
     # -------------------------------------------------------------- task mgmt
 
-    def stop_asset_task(self, asset_name):
-        """Cancel the asset's task; returns it (or None) so a caller can wait
-        for its session to close."""
-        task = self.asset_tasks.pop(asset_name, None)
+    def _running_assets(self, connection_id):
+        """The assets the connection's task collects, by the rows in force at
+        this moment: [(asset_id, asset_instances row)]. Empty when the
+        connection is not this gateway's, deleted or paused."""
+        connection = self.connections.get(connection_id)
+        if (
+            connection is None
+            or not self._is_own(connection)
+            or is_deleted(connection)
+            or not _enabled(connection)
+        ):
+            return []
+        running = []
+        for asset_id in sorted(self._dp_loaded, key=str):
+            asset = self.asset_instances.get(asset_id)
+            if (
+                asset is not None
+                and asset.get("connection_id") == connection_id
+                and not is_deleted(asset)
+                and _enabled(asset)
+            ):
+                running.append((asset_id, asset))
+        return running
+
+    def _sync_tasks(self, own, owned):
+        """Step 5 of :meth:`reconcile`. A connection has a task while it is
+        this gateway's, not deleted, not paused and has a running asset with
+        at least one datapoint."""
+        wanted = {}
+        for connection_id, connection in own.items():
+            if is_deleted(connection) or not _enabled(connection):
+                continue
+            if any(
+                asset.get("connection_id") == connection_id
+                and _enabled(asset)
+                and self.resolved.get(asset_id)
+                for asset_id, asset in owned.items()
+            ):
+                wanted[connection_id] = connection
+        for connection_id in list(self.connection_tasks):
+            if connection_id not in wanted:
+                print(f"Connection {_label(own.get(connection_id), connection_id)} stopped")
+                self.stop_connection_task(connection_id)
+        for connection_id, connection in wanted.items():
+            task = self.connection_tasks.get(connection_id)
+            if task is None or task.done() or self._task_rows.get(connection_id) is not connection:
+                print(f"Connection {_label(connection, connection_id)} started")
+                self.start_connection_task(connection_id, connection)
+
+    def stop_connection_task(self, connection_id, restart=False):
+        """Cancel the connection's task; returns it (or None) so a caller can
+        wait for its session to close."""
+        task = self.connection_tasks.pop(connection_id, None)
+        self._task_rows.pop(connection_id, None)
+        if not restart:
+            self._connections_down.discard(connection_id)
         if task is not None:
             task.cancel()
         return task
 
-    def start_asset_task(self, asset):
-        """(Re)start the asset's collection task. The new task first waits
-        (up to TASK_STOP_TIMEOUT) for the one it replaces to close its
-        session, so a device that takes one connection is never opened
-        twice."""
-        name = asset["asset_name"]
-        previous = self.stop_asset_task(name)
-        self.asset_tasks[name] = asyncio.create_task(self._collect_after(previous, asset))
+    def start_connection_task(self, connection_id, connection):
+        """(Re)start the connection's collection task with ``connection``
+        (its row). The new task first waits (up to TASK_STOP_TIMEOUT) for the
+        one it replaces to close its session, so a device that takes one
+        client is never opened twice."""
+        previous = self.stop_connection_task(connection_id, restart=True)
+        self._task_rows[connection_id] = connection
+        self.connection_tasks[connection_id] = asyncio.create_task(
+            self._collect_after(previous, connection_id, connection)
+        )
 
-    async def _collect_after(self, previous, asset):
+    async def _collect_after(self, previous, connection_id, connection):
         if previous is not None and not previous.done():
             await asyncio.wait({previous}, timeout=TASK_STOP_TIMEOUT)
-        await self.collect_asset(asset)
+        await self.collect_connection(connection_id, connection)
+
+    # -------------------------------------------------------------- collection
+
+    def _assets_provider(self, connection_id):
+        """Async callable handed to the session's stream: the running assets
+        of the connection that have datapoints, each as ``{"asset": row,
+        "datapoints": [resolved rows]}``, as they are at the call."""
+
+        async def provider():
+            entries = []
+            for asset_id, asset in self._running_assets(connection_id):
+                datapoints = self.resolved.get(asset_id)
+                if datapoints:
+                    entries.append({"asset": asset, "datapoints": list(datapoints.values())})
+            return entries
+
+        return provider
+
+    async def collect_connection(self, connection_id, connection):
+        """Session-lifecycle loop for one connection: create a session,
+        consume its stream (or pace demo values), and on any failure close
+        it, mark every running asset of the connection offline, back off one
+        interval and start over. DatapointsChanged restarts without backoff
+        and without the offline status."""
+        label = _label(connection, connection_id)
+        interval = _collect_interval(connection)
+        provider = self._assets_provider(connection_id)
+        while True:
+            backoff = interval
+            session = None
+            try:
+                session = self.adapter.create_session(connection)
+                if connection.get("demo_mode"):
+                    # Core-paced demo loop: works for push protocols too,
+                    # since no server-side subscription exists in demo mode.
+                    while True:
+                        batch = {
+                            entry["asset"]["asset_id"]: session.demo_values(entry["datapoints"])
+                            for entry in await provider()
+                        }
+                        await self._publish(connection_id, batch)
+                        await asyncio.sleep(interval)
+                else:
+                    stream = session.stream(provider, interval)
+                    async with aclosing(stream):
+                        async for batch in stream:
+                            await self._publish(connection_id, batch)
+                    print(f"connection {label}: stream ended, restarting")
+            except asyncio.CancelledError:
+                raise
+            except DatapointsChanged:
+                print(f"connection {label}: datapoints changed, opening a new session")
+                backoff = 0
+            except Exception as e:
+                print(f"connection {label} error: {e}")
+                try:
+                    await self._connection_failed(connection_id, e)
+                except Exception as status_error:
+                    print(f"Failed to record offline status: {status_error}")
+            finally:
+                if session is not None:
+                    try:
+                        await session.close()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        print(f"connection {label}: closing the session failed: {e}")
+            await asyncio.sleep(backoff)
+
+    async def _publish(self, connection_id, batch):
+        """Write one batch ``{asset_id: {datapoint_id: raw}}`` of a
+        connection: one measurements row per asset. An exception as an
+        asset's value sets that asset offline; assets the connection does
+        not run any more are skipped."""
+        if not isinstance(batch, dict):
+            raise TypeError(
+                f"a session returned {type(batch).__name__}, not {{asset_id: {{datapoint_id: raw}}}}"
+            )
+        running = dict(self._running_assets(connection_id))
+        for asset_id, value in batch.items():
+            asset = running.get(asset_id)
+            if asset is None:
+                continue
+            if isinstance(value, Exception):
+                await self._asset_failed(asset_id, value)
+                continue
+            try:
+                reached = await self._publish_asset(asset, value)
+            except Exception as e:
+                await self._asset_failed(asset_id, e)
+                continue
+            if reached:
+                await self._mark_online(connection_id, asset_id)
+
+    async def _publish_asset(self, asset, raw):
+        """Assemble and write one asset's measurements row:
+        ``{tsp, asset_id, asset_name, gateway_id, data}``.
+
+        Iterates the raw map's keys (not the datapoint list) so push
+        protocols can deliver partial batches without writing None entries
+        for absent datapoints. A datapoint with ``change_detection`` is
+        written only when its value differs from the last published value;
+        when that empties the row, nothing is sent. Returns whether the
+        reading held a datapoint of the asset (the device was reached)."""
+        if raw is None:
+            return False
+        if not isinstance(raw, dict):
+            raise TypeError(f"a reading is {type(raw).__name__}, not {{datapoint_id: raw}}")
+        asset_id = asset["asset_id"]
+        datapoints = self.resolved.get(asset_id) or {}
+        payload = {
+            "tsp": _now(),
+            "asset_id": asset_id,
+            "asset_name": asset.get("name"),
+            "gateway_id": self.device_key,
+            "data": {},
+        }
+        reached = False
+        for datapoint_id, raw_value in raw.items():
+            datapoint = datapoints.get(datapoint_id)
+            if datapoint is None:
+                continue
+            reached = True
+            entry = self.adapter.make_entry(asset, datapoint, raw_value)
+            if datapoint.get("change_detection"):
+                key = (asset_id, datapoint_id)
+                value = entry.get("value")
+                if self._last_values.get(key, _UNSET) == value:
+                    continue  # unchanged since last publish
+                self._last_values[key] = value
+            payload["data"][datapoint_id] = entry
+        if payload["data"]:
+            await self._send("measurements", payload)
+        return reached
+
+    async def _asset_failed(self, asset_id, exc):
+        """One asset could not be read: offline with the error's text,
+        reported once per outage."""
+        name = (self.asset_instances.get(asset_id) or {}).get("name") or asset_id
+        if await self._set_status(asset_id, "offline", str(exc)):
+            self._offline_by_asset.add(asset_id)
+            await self.report_exception(
+                exc, asset_name=name, fallback_user_message=f"'{name}' is not responding."
+            )
+
+    async def _connection_failed(self, connection_id, exc):
+        """The connection failed: every running asset on it goes offline with
+        the error's text. Reported once per outage, for the connection."""
+        for asset_id, _ in self._running_assets(connection_id):
+            self._offline_by_asset.discard(asset_id)
+            await self._set_status(asset_id, "offline", str(exc))
+        if connection_id in self._connections_down:
+            return
+        self._connections_down.add(connection_id)
+        label = _label(self.connections.get(connection_id), connection_id)
+        await self.report_exception(
+            exc,
+            asset_name=label,
+            fallback_user_message=f"The connection '{label}' is not responding.",
+        )
+
+    async def _mark_online(self, connection_id, asset_id):
+        """Record the online status. A recovery is told to the operator once:
+        for the connection after it failed, for the asset after it failed on
+        its own. First-ever online stays quiet — a toast per asset at every
+        startup would be noise, not signal."""
+        changed = await self._set_status(asset_id, "online")
+        if connection_id in self._connections_down:
+            self._connections_down.discard(connection_id)
+            label = _label(self.connections.get(connection_id), connection_id)
+            await self.report_error(
+                "recovered; data is flowing again",
+                level="info",
+                asset_name=label,
+                user_message=f"The connection '{label}' is back online.",
+            )
+        if asset_id in self._offline_by_asset:
+            self._offline_by_asset.discard(asset_id)
+            if changed:
+                name = (self.asset_instances.get(asset_id) or {}).get("name") or asset_id
+                await self.report_error(
+                    "recovered; data is flowing again",
+                    level="info",
+                    asset_name=name,
+                    user_message=f"'{name}' is back online.",
+                )
 
     # ---------------------------------------------------------- outbound writes
 
     async def _send(self, table, payload):
         """Write a data row to the platform, buffering it if the link is down.
 
-        The single write path for the live data streams (measurements,
-        assetstatus). Forward-only gateways (``store_data`` False) drop the
+        The single write path for the rows the gateway writes (measurements,
+        resolved_datapoints, asset_status). Forward-only gateways (``store_data`` False) drop the
         row. Otherwise the row is appended to the bounded buffer and a flush
         is started in the background (``_schedule_flush``); a network failure
         leaves the row (and any backlog) buffered for the next flush instead
@@ -995,13 +1429,13 @@ class Collector:
 
         ``_send`` never waits for the write: the SDK (ironflock >= 1.9) holds
         a table write for up to its ``reconnect_window`` (60 s) while the link
-        is down, and waiting for that here would stall the asset's collection
-        loop for the whole window on every reading.
+        is down, and waiting for that here would stall the connection's
+        collection loop for the whole window on every reading.
 
         The row is made storable first (see ``collector_core.storable``). This
         is the one door into the shared buffer, and a row the platform cannot
-        encode would otherwise sit at the buffer's head and block every asset's
-        writes; a repaired row is written, and the repair is reported.
+        encode would otherwise sit at the buffer's head and block every
+        connection's writes; a repaired row is written, and the repair is reported.
         """
         if not self.store_data:
             return
@@ -1020,7 +1454,7 @@ class Collector:
         drain runs and one waits behind it for the rows appended meanwhile.
         The task is held in ``_draining`` until it ends: nothing else
         references it, and the loop keeps tasks only weakly. Being a task of
-        its own, it is not cancelled with the asset task that sent the row.
+        its own, it is not cancelled with the connection task that sent the row.
         """
         if self._flush_queued:
             return
@@ -1135,10 +1569,11 @@ class Collector:
         order; they are refreshed one after the other with the SDK's
         ``refresh_transform`` (ironflock >= 1.11.0), so a board bound to them
         shows the change at once instead of at the transform's schedule tick.
-        The core calls this after it writes a table (a drained chunk, a
-        catalog write, the registration, the keep-alive) and after it applies
-        a row of its own gateway from a followed table (assets,
-        gateway_settings, datapoint_settings). An adapter calls it after
+        The core calls this after it writes a table (each drained chunk of
+        measurements, resolved_datapoints and asset_status, the registration)
+        and after it applies a row that concerns this gateway from a followed
+        table (gateway_settings, connections, asset_instances, asset_types,
+        asset_type_datapoints, asset_datapoints). An adapter calls it after
         writing a table of its own.
 
         Returns at once; call it from the event loop. Requests coalesce: per
@@ -1242,7 +1677,9 @@ class Collector:
 
     async def _report_repair(self, table, payload, problems):
         """Tell the operator once an hour per asset, table and kind of repair."""
-        asset_name = payload.get("asset_name") if isinstance(payload, dict) else None
+        asset_name = None
+        if isinstance(payload, dict):
+            asset_name = payload.get("asset_name") or payload.get("asset_id")
         key = (asset_name, table, tuple(problems))
         now = time.monotonic()
         last = self._repair_reported.get(key)
@@ -1263,63 +1700,40 @@ class Collector:
         )
 
     async def reassert_stale_rows(self):
-        """Rewrite the latest datapoints and assetstatus rows older than
-        ``reassert_after``, so table retention never drops a live entity.
+        """Rewrite the latest resolved_datapoints and asset_status rows older
+        than ``reassert_after``, so table retention never drops a live entity.
 
-        Writes full rows, not identity-only ones: the content comes from the
-        in-memory catalog (read at startup and kept current by the store) and
-        the last status write, which keeps the rewrite correct on a platform
-        without carry-over merges too. Both tables are the gateway's alone,
-        so a rewrite reverts nobody's edit. Requests a refresh of the
-        transforms over the tables written. Returns the number of rows
-        written; never raises — a failure is retried on the next pass.
-        """
+        Writes full rows, not identity-only ones: the content is the list and
+        the state in force, which keeps the rewrite correct on a platform
+        without carry-over merges too. Both tables are the gateway's alone, so
+        a rewrite reverts nobody's edit. The rows go through the outbound
+        buffer like every other write, and each drained chunk requests a
+        refresh of the transforms over its table. Rows of deleted assets and
+        removed datapoints are not rewritten. Returns the number of rows
+        written; never raises."""
         if not self.store_data or self.ironflock is None:
             return 0
         written = 0
         cutoff = time.time() - self.reassert_after
         stamp = _now()
-
-        stale = []
-        for row in list(self.datapoints):
-            when = _epoch_seconds(row.get("tsp"))
-            if when is None or when >= cutoff:
+        for key, when in list(self._written_at.items()):
+            if when >= cutoff:
                 continue
-            payload = {k: v for k, v in row.items() if k not in PLATFORM_COLUMNS}
-            payload["tsp"] = stamp
-            stale.append((row, payload))
-        for i in range(0, len(stale), BULK_CHUNK_MAX):
-            chunk = stale[i : i + BULK_CHUNK_MAX]
-            rows = [storable(payload)[0] for _, payload in chunk]
+            table, entity = key
+            if table == RESOLVED:
+                row = (self.resolved.get(entity[0]) or {}).get(entity[1])
+            else:
+                row = self._status.get(entity)
+            if row is None:
+                self._written_at.pop(key, None)
+                continue
+            self._written_at[key] = time.time()
             try:
-                await self.ironflock.append_rows_to_table("datapoints", rows)
+                await self._send(table, {**row, "tsp": stamp})
             except Exception as e:
-                print(f"keep-alive of {len(rows)} datapoint row(s) failed: {e}")
-                break
-            for row, _ in chunk:
-                row["tsp"] = stamp
-            written += len(rows)
-        if written:
-            self.request_refresh("datapoints")
-
-        monotonic_cutoff = time.monotonic() - self.reassert_after
-        for asset_name, (when, status, detail) in list(self._status_written.items()):
-            if when >= monotonic_cutoff or self._asset_status.get(asset_name) != status:
+                print(f"keep-alive of a {table} row failed: {e}")
                 continue
-            self._status_written[asset_name] = (time.monotonic(), status, detail)
-            await self._send(
-                "assetstatus",
-                {
-                    "tsp": stamp,
-                    "asset_name": asset_name,
-                    "gateway_id": self.device_key,
-                    "status": status,
-                    "detail": detail,
-                    "deleted": False,
-                },
-            )
             written += 1
-
         if written:
             print(f"keep-alive: rewrote {written} row(s) older than {self.reassert_after}s")
         return written
@@ -1335,8 +1749,8 @@ class Collector:
 
     async def _flush_loop(self):
         """Periodically retry draining the buffer, so a backlog is sent on
-        reconnect even when no new data is flowing (device also down, assets
-        paused)."""
+        reconnect even when no new data is flowing (device also down,
+        connections paused)."""
         while True:
             await asyncio.sleep(FLUSH_INTERVAL)
             if self._buffer:
@@ -1345,194 +1759,13 @@ class Collector:
                 except Exception as e:
                     print(f"flush loop error: {e}")
 
-    # -------------------------------------------------------------- collection
-
-    def _datapoints_provider(self, asset):
-        """Async callable handed to the session's stream: returns the current
-        datapoint list, re-resolving per cycle for resolve_each_cycle
-        adapters, and for cached adapters running prepare_datapoints while
-        no list is cached: at the task's start, after a failed discovery and
-        after DatapointsChanged."""
-
-        async def provider():
-            if self.adapter.resolve_each_cycle:
-                return await self.adapter.prepare_datapoints(asset, self.store)
-            datapoints = asset.get("datapoint_list")
-            if datapoints is None:
-                datapoints = await self.adapter.prepare_datapoints(asset, self.store)
-                asset["datapoint_list"] = datapoints
-                print("datapoint_list", datapoints)
-            return datapoints
-
-        return provider
-
-    def _datapoint_catalog(self, asset_name):
-        """Map ``datapoint_id`` -> catalog row for one asset."""
-        return {
-            row.get("datapoint_id"): row
-            for row in self.datapoints
-            if row.get("asset_name") == asset_name
-        }
-
-    def _with_demo_config(self, asset_name, datapoints):
-        """Datapoint dicts with the effective demo tuning merged in.
-
-        Per column of ``DEMO_DATAPOINT_COLUMNS`` the user's
-        ``datapoint_settings`` value wins when it is not null, then the
-        catalog row's value (a default the adapter derived from its spec),
-        then whatever the adapter's resolved dict carries.
-
-        Returns the originals untouched when there is nothing to merge, so the
-        common (unconfigured) case allocates nothing per cycle.
-        """
-        catalog = self._datapoint_catalog(asset_name)
-        merged = []
-        for datapoint in datapoints:
-            datapoint_id = datapoint.get("id")
-            settings = self.datapoint_settings.get((asset_name, datapoint_id)) or {}
-            row = catalog.get(datapoint_id) or {}
-            demo = {}
-            for column in DEMO_DATAPOINT_COLUMNS:
-                if settings.get(column) is not None:
-                    demo[column] = settings[column]
-                elif row.get(column) is not None:
-                    demo[column] = row[column]
-            merged.append({**datapoint, **demo} if demo else datapoint)
-        return merged
-
-    def _clear_datapoint_values(self, asset_name):
-        """Drop the change-detection cache for a removed asset."""
-        for key in [k for k in self._last_values if k[0] == asset_name]:
-            del self._last_values[key]
-
-    async def _publish_batch(self, asset, datapoints, raw):
-        """Assemble and write one measurements row from a yielded batch.
-
-        Iterates the raw map's keys (not the datapoint list) so push
-        protocols can deliver partial batches without writing None entries
-        for absent datapoints. An empty raw map writes nothing. Returns
-        whether anything was published.
-
-        Each datapoint is gated by its ``datapoint_settings`` row: an explicit
-        ``enabled == False`` drops it (per-datapoint pause), and with
-        ``change_detection`` set it is written only when its value differs from
-        the last published value. Without a row, or with both off, the full
-        snapshot is written; when gating empties the row, nothing is sent.
-        """
-        asset_name = asset["asset_name"]
-        by_id = {dp["id"]: dp for dp in datapoints if dp.get("id")}
-        settings = self.datapoint_settings
-        payload = {
-            "tsp": _now(),
-            "asset_name": asset_name,
-            "gateway_id": self.device_key,
-            "data": {},
-        }
-        for datapoint_id, raw_value in (raw or {}).items():
-            datapoint = by_id.get(datapoint_id)
-            if datapoint is None:
-                continue
-            meta = settings.get((asset_name, datapoint_id))
-            if meta is not None and meta.get("enabled") is False:
-                continue  # datapoint paused
-            entry = self.adapter.make_entry(asset, datapoint, raw_value)
-            if meta is not None and bool(meta.get("change_detection")):
-                key = (asset_name, datapoint_id)
-                value = entry.get("value")
-                if self._last_values.get(key, _UNSET) == value:
-                    continue  # unchanged since last publish
-                self._last_values[key] = value
-            payload["data"][datapoint_id] = entry
-
-        if not payload["data"]:
-            return False
-        await self._send("measurements", payload)
-        return True
-
-    async def _mark_online(self, asset):
-        """Record the online status; on a recovery (offline -> online) also
-        inform the operator, mirroring the one-toast-per-transition rule the
-        offline path follows. First-ever online stays quiet — a toast per
-        asset at every startup would be noise, not signal."""
-        asset_name = asset["asset_name"]
-        was_offline = self._asset_status.get(asset_name) == "offline"
-        if await self.set_asset_status(asset, "online") and was_offline:
-            await self.report_error(
-                "recovered; data is flowing again",
-                level="info",
-                asset_name=asset_name,
-                user_message=f"'{asset_name}' is back online.",
-            )
-
-    async def collect_asset(self, asset):
-        """Session-lifecycle loop for one asset: create a session, consume its
-        stream (or pace demo values), and on any failure close it, mark the
-        asset offline, back off one interval and start over.
-        DatapointsChanged invalidates the cached datapoint list and restarts
-        without backoff."""
-        asset_name = asset["asset_name"]
-        interval = _collect_interval(asset)
-        provider = self._datapoints_provider(asset)
-        while True:
-            backoff = interval
-            session = None
-            try:
-                session = self.adapter.create_session(asset)
-                if asset.get("demo_mode"):
-                    # Core-paced demo loop: works for push protocols too,
-                    # since no server-side subscription exists in demo mode.
-                    while True:
-                        datapoints = await provider()
-                        demo = self._with_demo_config(asset_name, datapoints)
-                        if await self._publish_batch(
-                            asset, datapoints, session.demo_values(demo)
-                        ):
-                            await self._mark_online(asset)
-                        await asyncio.sleep(interval)
-                else:
-                    stream = session.stream(provider, interval)
-                    async with aclosing(stream):
-                        async for datapoints, raw in stream:
-                            if await self._publish_batch(asset, datapoints, raw):
-                                await self._mark_online(asset)
-                    print(f"collect_asset {asset_name}: stream ended, restarting")
-            except asyncio.CancelledError:
-                raise
-            except DatapointsChanged:
-                print(f"collect_asset {asset_name}: datapoints changed, re-discovering")
-                asset.pop("datapoint_list", None)
-                backoff = 0
-            except Exception as e:
-                print(f"collect_asset {asset_name} error: {e}")
-                try:
-                    # Report to the board's toast only on the actual transition
-                    # to offline, not on every retry cycle, so a persistently
-                    # failing asset pops one toast (and one again after a
-                    # recovery + new failure), never a stream of them.
-                    if await self.set_asset_status(asset, "offline", str(e)):
-                        await self.report_exception(
-                            e,
-                            asset_name=asset_name,
-                            fallback_user_message=f"{asset_name} is not responding",
-                        )
-                except Exception as status_error:
-                    print(f"Failed to record offline status: {status_error}")
-            finally:
-                if session is not None:
-                    try:
-                        await session.close()
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as e:
-                        print(f"collect_asset {asset_name}: closing the session failed: {e}")
-            await asyncio.sleep(backoff)
-
     # ------------------------------------------------------------------- run
 
     async def run(self):
         _tolerate_unencodable_output()
         try:
-            # The gateway shows up on the board first, whatever the assets do.
+            # The gateway shows up on the board first, whatever the
+            # connections do.
             await self.register_gateway()
 
             # Each followed table is subscribed before it is read, so a row
@@ -1541,19 +1774,24 @@ class Collector:
             await self.load_gateway_settings()
             await self._apply_adapter_settings(self.settings)
 
-            self.datapoints = await self.load_datapoints()
-            self.store = DatapointStore(
-                self.ironflock,
-                self.device_key,
-                self.datapoints,
-                store_data=self.store_data,
-                on_write=self.request_refresh,
-            )
-            await self.load_datapoint_settings()
-            await self.load_asset_configs()
+            await self.load_own_rows()
+            await self.follow_asset_model()
+            self._ready = True
+            await self.reconcile()
+            if self._dirty:
+                self._request_reconcile()
+            if not any(self._is_own(row) and not is_deleted(row) for row in self.connections.values()):
+                print("No connections found for this gateway. Please add a connection and an asset first.")
+                await self.report_error(
+                    "no connections found for this gateway",
+                    level="info",
+                    user_message=(
+                        "No connections configured yet — add a connection and an asset to start collecting."
+                    ),
+                )
 
             # Drains the offline buffer on reconnect even when no new data
-            # flows, and rewrites long-unchanged catalog and status rows
+            # flows, and rewrites long-unchanged resolved rows and states
             # before table retention can drop them (see REASSERT_AFTER). Held
             # in _background: the loop keeps tasks only weakly.
             for loop in (self._flush_loop(), self._reassert_loop()):
@@ -1561,9 +1799,10 @@ class Collector:
                 self._background.add(task)
                 task.add_done_callback(self._background.discard)
 
-            # Table subscriptions are active now, so asset rows appended by
-            # protocol background work (e.g. network discovery) are picked up.
-            # A discovery failure must not abort startup — report and continue.
+            # Table subscriptions are active now, so connection and asset
+            # rows written by protocol background work (e.g. network
+            # discovery) are picked up. A discovery failure must not abort
+            # startup — report and continue.
             try:
                 await self.adapter.start_background(self)
             except Exception as e:

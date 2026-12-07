@@ -11,10 +11,7 @@ from collector_core.collector import Collector
 
 
 class _Adapter(ProtocolAdapter):
-    async def prepare_datapoints(self, asset, store):
-        return []
-
-    def create_session(self, asset):
+    def create_session(self, connection):
         return None
 
     def format_value(self, asset, dp, raw):

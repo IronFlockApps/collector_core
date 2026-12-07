@@ -10,17 +10,20 @@
 #
 # It holds two generations of tables:
 #
-# 1. collector_core v3, which this version of the code implements: the seven
-#    tables gateway_registry, gateway_settings, assets, datapoints,
-#    datapoint_settings, measurements and assetstatus. Apps add connection
-#    parameters to `assets`, address/decode metadata to `datapoints` and their
-#    own settings to `gateway_settings`.
-# 2. The asset model, the contract of collector_core 4.0 (ASSET_MODEL_PLAN.md):
-#    asset_types, asset_type_datapoints, connections, asset_instances,
-#    asset_datapoints, resolved_datapoints and asset_status, plus `asset_id` on
-#    measurements. The Industrial Collector (plc_collector) owns this model;
-#    its design/entities.md defines it and this file follows it. The code of
-#    this version neither reads nor writes these tables.
+# 1. collector_core v3: the seven tables gateway_registry, gateway_settings,
+#    assets, datapoints, datapoint_settings, measurements and assetstatus.
+#    gateway_registry, gateway_settings and measurements stay in use. The code
+#    of this version neither reads nor writes assets, datapoints,
+#    datapoint_settings and assetstatus; the migration of a gateway's old rows
+#    at its first start on 4.0 will read them.
+# 2. The asset model, the contract of collector_core 4.0 (ASSET_MODEL_PLAN.md),
+#    which this version of the code implements: asset_types,
+#    asset_type_datapoints, connections, asset_instances, asset_datapoints,
+#    resolved_datapoints and asset_status, plus `asset_id` on measurements.
+#    The Industrial Collector (plc_collector) owns this model; its
+#    design/entities.md defines it and this file follows it. Apps add their
+#    driver, endpoint and security columns to `connections` and their own
+#    settings to `gateway_settings`.
 #
 # IronFlock fixes a table's entity key with the first release that contains the
 # table. So the asset model has tables of its own, and `assets`, `datapoints`,
@@ -111,12 +114,12 @@ data:
           description: Max number of data rows to buffer locally while the cloud link is down; flushed in order on reconnect. Oldest dropped when full. Missing/null uses the app default.
           dataType: numeric
 
-    # The connected protocol endpoints (machines, controllers, servers,
+    # v3: the connected protocol endpoints (machines, controllers, servers,
     # masters) reachable from a gateway. One row per asset; identity is
-    # (gateway_id, asset_name) — a rename creates a new asset. Apps add
-    # connection parameter columns (host, port, endpoint_url, ...). No
-    # dropAfter: nothing rewrites an unchanged asset, so its row must not age
-    # out.
+    # (gateway_id, asset_name) — a rename creates a new asset. No dropAfter:
+    # nothing rewrites an unchanged asset, so its row must not age out. Not
+    # read or written by collector_core 4.0; successor: connections and
+    # asset_instances.
     - tablename: assets
       description: >-
         The assets (machines, controllers, servers) each gateway collects from. Written by the board's forms and
@@ -162,11 +165,10 @@ data:
         #   description: True if this asset was created by the network scan rather than by a user.
         #   dataType: boolean
 
-    # The catalog of single value streams per asset, discovered by the
+    # v3: the catalog of single value streams per asset, discovered by the
     # protocol or derived from the datapoint_spec; maintained by the gateway
-    # (upsert + soft-delete). Apps add protocol metadata columns (register
-    # offset, object type, node class, port/sensor identity, ...). The user's
-    # per-datapoint switches live in datapoint_settings.
+    # (upsert + soft-delete). Not read or written by collector_core 4.0;
+    # successor: resolved_datapoints.
     - tablename: datapoints
       description: >-
         The catalog of value streams per asset, written only by the gateway (discovery, the datapoint spec,
@@ -220,8 +222,9 @@ data:
           description: True when the datapoint (or its asset) is gone; written by the gateway.
           dataType: boolean
 
-    # The user's per-datapoint switches. No dropAfter: nothing rewrites these
-    # rows, so they must not age out.
+    # v3: the user's per-datapoint switches. No dropAfter: nothing rewrites
+    # these rows, so they must not age out. Not read or written by
+    # collector_core 4.0; successor: asset_datapoints (enabled has none).
     - tablename: datapoint_settings
       description: >-
         Users' per-datapoint switches, written by the board and the AI assistant (configured_by says which).
@@ -275,10 +278,11 @@ data:
           dataType: string
 
     # The actual timeseries recordings: one row per asset per collected
-    # batch. `data` holds one entry per datapoint with the standard shape
-    # {name, units, value} plus optional protocol extras (status, source_tsp,
-    # ...). Rows are snapshots: a row contains the full current state of the
-    # asset (push protocols merge last-known values per window).
+    # batch, with asset_id, asset_name and gateway_id. `data` holds one entry
+    # per datapoint with the standard shape {name, units, value} plus optional
+    # protocol extras (status, source_tsp, ...). Rows are snapshots: a row
+    # contains the full current state of the asset (push protocols merge
+    # last-known values per window).
     - tablename: measurements
       description: Timeseries recordings, one row per asset per collected batch. Written by the gateway.
       chunkTimeInterval: 1 hour
@@ -310,9 +314,9 @@ data:
           description: 'Collected readings as JSON: {datapoint_id: {name, units, value, ...extras}}'
           dataType: json
 
-    # Asset state transitions written by the core (online | offline |
-    # paused): latest row per asset = current state, full history =
-    # availability log. Fully core-owned; no protocol columns.
+    # v3: asset state transitions (online | offline | paused), keyed by
+    # (gateway_id, asset_name). Not read or written by collector_core 4.0;
+    # successor: asset_status.
     - tablename: assetstatus
       description: Asset state transitions (online, offline, paused). Written by the gateway.
       chunkTimeInterval: 1 week
@@ -345,8 +349,8 @@ data:
           dataType: boolean
 
     # ------------------------------------------------------------------
-    # THE ASSET MODEL: contract of collector_core 4.0, not used by this
-    # version's code. Three levels with one shape of datapoint row:
+    # THE ASSET MODEL: contract of collector_core 4.0, which this version's
+    # code follows and writes. Three levels with one shape of datapoint row:
     #   class                    asset_types, asset_type_datapoints
     #   instance, as configured  connections, asset_instances, asset_datapoints
     #   instance, resolved       resolved_datapoints

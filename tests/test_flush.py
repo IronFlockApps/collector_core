@@ -10,10 +10,7 @@ from collector_core.collector import BULK_CHUNK_MAX, Collector, outage_cause
 
 
 class _Adapter(ProtocolAdapter):
-    async def prepare_datapoints(self, asset, store):
-        return []
-
-    def create_session(self, asset):
+    def create_session(self, connection):
         return None
 
     def format_value(self, asset, dp, raw):
@@ -45,10 +42,10 @@ def _collector(items, **kw):
 
 async def test_groups_consecutive_same_table():
     c = _collector([("measurements", "m1"), ("measurements", "m2"),
-                    ("assetstatus", "s1"), ("measurements", "m3")])
+                    ("asset_status", "s1"), ("measurements", "m3")])
     await c._flush()
     assert c.ironflock.calls == [("measurements", ["m1", "m2"]),
-                                 ("assetstatus", ["s1"]),
+                                 ("asset_status", ["s1"]),
                                  ("measurements", ["m3"])]
     assert not c._buffer
 
@@ -65,11 +62,11 @@ async def test_chunk_cap_splits_long_run():
 
 async def test_failure_requeues_unsent_oldest_first():
     c = _collector([("measurements", "m1"), ("measurements", "m2"),
-                    ("assetstatus", "s1"), ("measurements", "m3")],
-                   fail_on="assetstatus")
+                    ("asset_status", "s1"), ("measurements", "m3")],
+                   fail_on="asset_status")
     await c._flush()
     assert c.ironflock.calls == [("measurements", ["m1", "m2"])]
-    assert list(c._buffer) == [("assetstatus", "s1"), ("measurements", "m3")]
+    assert list(c._buffer) == [("asset_status", "s1"), ("measurements", "m3")]
 
 
 async def test_chunk_failure_keeps_already_sent_chunks():
@@ -132,14 +129,14 @@ class GatedIF(FakeIF):
 
 
 async def test_a_caller_cancelled_mid_write_loses_no_row():
-    """The drain usually runs inside an asset's collection task, which an app
-    cancels on every edit of that asset. The rows the drain took out of the
-    shared buffer - other assets' too - must still be written, and only
-    once: the write in flight may already have landed, so putting the rows
-    back would duplicate them."""
+    """A drain's caller can be cancelled mid-write (a connection task is
+    cancelled on every edit of its connection). The rows the drain took out
+    of the shared buffer - other connections' too - must still be written,
+    and only once: the write in flight may already have landed, so putting
+    the rows back would duplicate them."""
     c = Collector(device_name="d", device_key=1, adapter=_Adapter())
     c.set_ironflock(GatedIF())
-    c._buffer = deque([("measurements", "b1"), ("measurements", "b2"), ("assetstatus", "a1")])
+    c._buffer = deque([("measurements", "b1"), ("measurements", "b2"), ("asset_status", "a1")])
     caller = asyncio.ensure_future(c._flush())
     await asyncio.sleep(0.01)                 # the drain took the rows; the write waits
     assert not c._buffer
@@ -151,7 +148,7 @@ async def test_a_caller_cancelled_mid_write_loses_no_row():
         if len(c.ironflock.calls) == 2:
             break
         await asyncio.sleep(0.01)
-    assert c.ironflock.calls == [("measurements", ["b1", "b2"]), ("assetstatus", ["a1"])]
+    assert c.ironflock.calls == [("measurements", ["b1", "b2"]), ("asset_status", ["a1"])]
     assert not c._buffer and not c._draining
 
 
@@ -164,7 +161,7 @@ async def _settle(c):
 async def test_a_send_does_not_wait_for_a_held_write():
     """The SDK holds a table write for up to its reconnect window (60 s)
     while the link is down. _send must return at once all the same, or every
-    reading would stall its asset's collection loop for the whole window."""
+    reading would stall its connection's collection loop for the whole window."""
     c = Collector(device_name="d", device_key=1, adapter=_Adapter())
     c.set_ironflock(GatedIF())
     c._buffer = deque([("measurements", {"asset_name": "B", "data": {}})])

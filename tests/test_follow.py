@@ -1,206 +1,327 @@
 """The board-written tables are followed the way the platform expects.
 
-``gateway_settings``, ``assets`` and ``datapoint_settings`` are subscribed
-first, then read with the latest marker; a row applies only when it is this
-gateway's and its tsp is newer than the one in force, and a NULL ``deleted``
-is a live row. The ``datapoints`` catalog is the gateway's own: read once at
-startup, never followed. The core never writes ``assets``.
+``gateway_settings`` and the five tables of the asset model are subscribed
+first, then read with the latest marker; a row applies only when its tsp is
+newer than the one in force for its entity, and a NULL ``deleted`` is a live
+row. A gateway serves the connections that name it and the assets on them,
+whatever order their rows arrive in, and lets go of what moves to another
+gateway without writing for it again.
 """
 
 import asyncio
-from datetime import datetime, timezone
 
-from collector_core.adapter import DatapointStore, ProtocolAdapter
-from collector_core.collector import DEFAULT_BUFFER_SIZE, Collector
+import pytest
 
-
-class _Adapter(ProtocolAdapter):
-    def __init__(self):
-        self.settings = []
-
-    async def prepare_datapoints(self, asset, store):
-        return []
-
-    def create_session(self, asset):
-        return None
-
-    def format_value(self, asset, dp, raw):
-        return raw
-
-    async def apply_settings(self, settings_row):
-        self.settings.append(settings_row)
+from collector_core import resolver
+from collector_core.collector import DEFAULT_BUFFER_SIZE, FOLLOWED_KEYS
+from fakes import (
+    FakeIF,
+    asset,
+    collector,
+    connection,
+    datapoint,
+    iso,
+    ms,
+    settle,
+    start,
+    stop,
+    until,
+)
 
 
-class FakeIF:
-    """Records subscriptions, reads and writes; ``during_read`` runs inside a
-    read, like a row the platform stores between the subscription and the
-    read."""
-
-    def __init__(self, rows=None, during_read=None):
-        self.rows = rows or {}
-        self.during_read = during_read or {}
-        self.log = []
-        self.handlers = {}
-        self.queries = {}
-        self.written = []
-        self.reported = []
-
-    async def subscribe_to_table(self, table, handler):
-        self.log.append(("subscribe", table))
-        self.handlers[table] = handler
-
-    async def getHistory(self, table, params):
-        self.log.append(("read", table))
-        self.queries[table] = params
-        hook = self.during_read.get(table)
-        if hook:
-            await hook(self)
-        return list(self.rows.get(table, []))
-
-    async def deliver(self, table, row):
-        result = self.handlers[table](row)
-        if asyncio.iscoroutine(result):
-            await result
-
-    async def append_to_table(self, table, row):
-        self.written.append((table, row))
-
-    async def append_rows_to_table(self, table, rows):
-        self.written.extend((table, row) for row in rows)
-
-    async def report_error(self, message, level="error", user_message=None, **kwargs):
-        self.reported.append((message, level, user_message))
-
-
-def _collector(fake, **kw):
-    c = Collector(device_name="gw", device_key=1, adapter=_Adapter(), **kw)
-    c.set_ironflock(fake)
-    return c
-
-
-def _ms(second):
-    """A tsp as a history read returns it: epoch milliseconds."""
-    return datetime(2026, 1, 1, 0, 0, second, tzinfo=timezone.utc).timestamp() * 1000
-
-
-def _iso(second):
-    """The same moment as a table event carries it: ISO text."""
-    return datetime(2026, 1, 1, 0, 0, second, tzinfo=timezone.utc).isoformat()
-
-
-def _dp(dp_id, tsp, **extra):
-    return {"tsp": tsp, "gateway_id": 1, "asset_name": "A", "datapoint_id": dp_id, **extra}
-
-
-def _setting(dp_id, tsp, **extra):
-    return {"tsp": tsp, "gateway_id": 1, "asset_name": "A", "datapoint_id": dp_id, **extra}
-
-
-def _asset(tsp, name="A", **extra):
-    return {"tsp": tsp, "gateway_id": 1, "asset_name": name, **extra}
-
-
-def _gw(tsp, gateway_id=1, **extra):
-    return {"tsp": tsp, "gateway_id": gateway_id, **extra}
-
-
-def _record_configures(c, delay=0):
-    configured = []
-
-    async def configure_asset(asset, assets):
-        await asyncio.sleep(delay)
-        configured.append(asset)
-
-    c.configure_asset = configure_asset
-    return configured
+def _model():
+    return {
+        "connections": [connection("c1")],
+        "asset_instances": [asset("a1")],
+        "asset_datapoints": [datapoint("a1", "t")],
+    }
 
 
 # ------------------------------------------------------------- reading rules
 
 
+async def test_the_followed_tables_are_subscribed_before_any_is_read():
+    fake = FakeIF(rows=_model())
+    c = collector(fake)
+    await start(c)
+    await stop(c)
+    subscribed = [table for kind, table in fake.log if kind == "subscribe"]
+    assert set(subscribed) == set(FOLLOWED_KEYS)
+    last_subscribe = max(i for i, (kind, _) in enumerate(fake.log) if kind == "subscribe")
+    for i, (kind, table) in enumerate(fake.log):
+        if kind == "read" and table in FOLLOWED_KEYS:
+            assert i > last_subscribe, table
+
+
 async def test_reads_use_the_latest_marker_and_no_deleted_predicate():
-    fake = FakeIF()
-    c = _collector(fake)
-    _record_configures(c)
-    await c.load_gateway_settings()
-    await c.load_datapoints()
-    await c.load_datapoint_settings()
-    await c.load_asset_configs()
-    assert set(fake.queries) == {"gateway_settings", "datapoints", "datapoint_settings", "assets"}
-    for table, params in fake.queries.items():
+    fake = FakeIF(rows=_model())
+    c = collector(fake)
+    await start(c)
+    await stop(c)
+    for table, params in fake.queries:
         filters = params["filterAnd"]
         assert {"latest": True} in filters, table
         assert not any(f.get("column") in ("latest_flag", "deleted") for f in filters), table
 
 
-async def test_per_gateway_reads_filter_on_this_gateways_id():
-    fake = FakeIF()
-    c = _collector(fake)
-    await c.load_gateway_settings()
-    await c.load_datapoints()
-    await c.load_datapoint_settings()
-    own = {"column": "gateway_id", "operator": "=", "value": 1}
-    for table in ("gateway_settings", "datapoints", "datapoint_settings"):
-        assert own in fake.queries[table]["filterAnd"], table
-
-
-async def test_followed_tables_are_subscribed_before_they_are_read():
-    fake = FakeIF()
-    c = _collector(fake)
-    _record_configures(c)
-    await c.load_gateway_settings()
-    await c.load_datapoints()
-    await c.load_datapoint_settings()
-    await c.load_asset_configs()
-    assert fake.log == [
-        ("subscribe", "gateway_settings"), ("read", "gateway_settings"),
-        ("read", "datapoints"),  # the gateway's own catalog: read, not followed
-        ("subscribe", "datapoint_settings"), ("read", "datapoint_settings"),
-        ("subscribe", "assets"), ("read", "assets"),
-        ("read", "assets"),  # the rows without a gateway, to report them
+async def test_reads_ask_for_this_gateway_and_what_it_serves():
+    fake = FakeIF(rows=_model())
+    c = collector(fake)
+    await start(c)
+    await stop(c)
+    predicates = {
+        table: [f for f in params["filterAnd"] if "column" in f] for table, params in fake.queries
+    }
+    own = [{"column": "gateway_id", "operator": "=", "value": 1}]
+    assert predicates["connections"] == own
+    assert predicates["resolved_datapoints"] == own
+    assert predicates["asset_status"] == own
+    assert predicates["asset_types"] == [] and predicates["asset_type_datapoints"] == []
+    assert predicates["asset_instances"] == [
+        {"column": "connection_id", "operator": "IN", "value": ["c1"]}
+    ]
+    assert predicates["asset_datapoints"] == [
+        {"column": "asset_id", "operator": "IN", "value": ["a1"]}
     ]
 
 
-async def test_the_core_follows_neither_gateways_nor_datapoints():
-    fake = FakeIF()
-    c = _collector(fake)
-    _record_configures(c)
-    await c.load_gateway_settings()
-    await c.load_datapoints()
-    await c.load_datapoint_settings()
-    await c.load_asset_configs()
+async def test_the_core_does_not_follow_the_old_tables_or_its_own():
+    fake = FakeIF(rows=_model())
+    c = collector(fake)
+    await start(c)
+    await until(lambda: fake.writes("measurements"))
+    await stop(c)
     touched = {table for _, table in fake.log}
-    assert "gateway_registry" not in touched
-    assert ("subscribe", "datapoints") not in fake.log
+    assert not touched & {"assets", "datapoints", "datapoint_settings", "assetstatus"}
+    assert ("subscribe", "resolved_datapoints") not in fake.log
+    assert ("subscribe", "asset_status") not in fake.log
+    written = {table for table, _ in fake.written}
+    assert written <= {"resolved_datapoints", "asset_status", "measurements"}
 
 
 async def test_rows_without_a_deleted_flag_are_live():
     fake = FakeIF(rows={
-        "datapoints": [_dp("ai:1", _ms(1), deleted=None), _dp("ai:2", _ms(1), deleted=True),
-                       _dp("ai:3", _ms(1))],
-        "assets": [_asset(_ms(1), "A", deleted=None), _asset(_ms(1), "B", deleted=True),
-                   _asset(_ms(1), "C", deleted=False)],
+        "connections": [connection("c1")],
+        "asset_instances": [asset("a1", deleted=None), asset("a2", deleted=True),
+                            asset("a3", deleted=False)],
+        "asset_datapoints": [datapoint("a1"), datapoint("a2"), datapoint("a3"),
+                             datapoint("a1", "p", deleted=None)],
     })
-    c = _collector(fake)
-    configured = _record_configures(c)
-    datapoints = await c.load_datapoints()
-    await c.load_asset_configs()
-    assert sorted(dp["datapoint_id"] for dp in datapoints) == ["ai:1", "ai:3"]
-    assert sorted(a["asset_name"] for a in configured) == ["A", "C"]
+    c = collector(fake)
+    await start(c)
+    await stop(c)
+    assert sorted(c.resolved) == ["a1", "a3"]
+    assert sorted(c.resolved["a1"]) == ["p", "t"]
 
 
-async def test_other_gateways_catalog_rows_are_ignored():
-    fake = FakeIF(rows={"datapoints": [{**_dp("ai:1", _ms(1)), "gateway_id": 2}]})
-    c = _collector(fake)
-    assert await c.load_datapoints() == []
+# ------------------------------------------------------------- the tsp rule
+
+
+async def test_the_same_row_from_the_read_and_the_event_is_applied_once():
+    c = collector()
+    assert c._apply_row("connections", connection("c1", tsp=ms(3)))
+    assert not c._apply_row("connections", connection("c1", tsp=iso(3)))
+    assert c._apply_row("connections", connection("c1", tsp=iso(4)))
+
+
+async def test_an_older_read_never_replaces_a_newer_event():
+    async def edited_meanwhile(fake):
+        await fake.deliver("connections", connection("c1", tsp=iso(9), enabled=True))
+
+    async def renamed_meanwhile(fake):
+        await fake.deliver("asset_instances", asset("a1", tsp=iso(9), name="New"))
+
+    fake = FakeIF(
+        rows={"connections": [connection("c1", enabled=False)],
+              "asset_instances": [asset("a1", name="Old")],
+              "asset_datapoints": [datapoint()]},
+        during_read={"connections": edited_meanwhile, "asset_instances": renamed_meanwhile},
+    )
+    c = collector(fake)
+    await start(c)
+    assert c.connections["c1"]["enabled"] is True
+    assert c.asset_instances["a1"]["name"] == "New"
+    assert "c1" in c.connection_tasks
+    await until(lambda: fake.writes("measurements"))
+    await stop(c)
+    assert {row["asset_name"] for row in fake.writes("measurements")} == {"New"}
+    assert "paused" not in fake.statuses("a1")
+
+
+async def test_an_older_event_after_a_newer_one_is_dropped():
+    fake = FakeIF(rows=_model())
+    c = collector(fake)
+    await start(c)
+    await fake.deliver("asset_datapoints", datapoint(tsp=iso(5), unit="bar"))
+    await fake.deliver("asset_datapoints", datapoint(tsp=iso(3), unit="psi"))
+    await settle(c)
+    await stop(c)
+    assert c.resolved["a1"]["t"]["unit"] == "bar"
+    assert [row["unit"] for row in fake.writes("resolved_datapoints")] == ["C", "bar"]
+
+
+async def test_rows_without_their_key_are_skipped():
+    c = collector()
+    assert not c._apply_row("connections", {"tsp": ms(1), "gateway_id": 1})
+    assert not c._apply_row("asset_instances", {"tsp": ms(1), "asset_id": "", "name": "x"})
+    assert not c._apply_row("asset_type_datapoints", {"tsp": ms(1), "asset_type_id": "T"})
+    assert c.connections == {} and c.asset_instances == {} and c.asset_type_datapoints == {}
+
+
+# --------------------------------------------------------------- arrival order
+
+
+async def test_an_asset_and_its_datapoints_before_their_connection():
+    fake = FakeIF()
+    c = collector(fake)
+    await start(c)
+    await fake.deliver("asset_instances", asset("a1", tsp=iso(2)))
+    await fake.deliver("asset_datapoints", datapoint(tsp=iso(3)))
+    await settle(c)
+    assert c.connection_tasks == {} and fake.written == []
+    await fake.deliver("connections", connection("c1", tsp=iso(4)))
+    await settle(c)
+    assert [row["datapoint_id"] for row in fake.writes("resolved_datapoints")] == ["t"]
+    await until(lambda: fake.writes("measurements"))
+    await stop(c)
+
+
+async def test_datapoint_rows_before_their_asset():
+    fake = FakeIF(rows={"connections": [connection("c1")]})
+    c = collector(fake)
+    await start(c)
+    await fake.deliver("asset_datapoints", datapoint(tsp=iso(2)))
+    await fake.deliver("asset_datapoints", datapoint(dp="p", tsp=iso(2)))
+    await settle(c)
+    assert "a1" not in c.asset_datapoints  # not this gateway's yet: not kept
+    await fake.deliver("asset_instances", asset("a1", tsp=iso(3)))
+    await settle(c)
+    assert sorted(c.resolved["a1"]) == ["p", "t"]
+    await until(lambda: fake.writes("measurements"))
+    await stop(c)
+
+
+async def test_a_datapoint_row_saved_while_the_asset_is_read_is_kept():
+    async def saved_meanwhile(fake):
+        await fake.deliver("asset_datapoints", datapoint(dp="new", tsp=iso(5)))
+
+    fake = FakeIF(rows=_model(), during_read={"asset_datapoints": saved_meanwhile})
+    c = collector(fake)
+    await start(c)
+    await stop(c)
+    assert sorted(c.resolved["a1"]) == ["new", "t"]
+
+
+# ---------------------------------------------------------------- types
+
+
+async def test_type_rows_are_kept_and_the_assets_are_resolved_again(monkeypatch):
+    calls = []
+    real = resolver.resolve
+
+    def recording(asset_row, own_rows, types=None, type_datapoints=None, discovered=None):
+        calls.append((asset_row["asset_id"], dict(types), {k: dict(v) for k, v in type_datapoints.items()}))
+        return real(asset_row, own_rows, types, type_datapoints, discovered)
+
+    monkeypatch.setattr(resolver, "resolve", recording)
+    fake = FakeIF(rows={**_model(), "asset_types": [{"tsp": ms(1), "asset_type_id": "T", "name": "Pump"}]})
+    c = collector(fake)
+    await start(c)
+    assert c.asset_types["T"]["name"] == "Pump"
+    calls.clear()
+    await fake.deliver("asset_type_datapoints", {"tsp": iso(2), "asset_type_id": "T",
+                                                 "datapoint_id": "flow", "unit": "l/min"})
+    await settle(c)
+    assert c.asset_type_datapoints["T"]["flow"]["unit"] == "l/min"
+    assert calls and calls[-1][0] == "a1"
+    assert calls[-1][2] == {"T": {"flow": c.asset_type_datapoints["T"]["flow"]}}
+    calls.clear()
+    await fake.deliver("asset_types", {"tsp": iso(3), "asset_type_id": "T", "name": "Pump 2"})
+    await settle(c)
+    assert calls and calls[-1][1]["T"]["name"] == "Pump 2"
+    await stop(c)
+
+
+# ---------------------------------------------------------- other gateways
+
+
+async def test_another_gateways_connection_and_assets_are_not_served():
+    fake = FakeIF(rows={
+        "connections": [connection("c1", gateway_id=2)],
+        "asset_instances": [asset("a1")],
+        "asset_datapoints": [datapoint()],
+    })
+    c = collector(fake)
+    await start(c)
+    await fake.deliver("connections", connection("c2", tsp=iso(2), gateway_id=2))
+    await fake.deliver("asset_instances", asset("a2", tsp=iso(2), connection_id="c2"))
+    await settle(c)
+    assert c.connection_tasks == {} and fake.written == []
+    assert not [t for t, _ in fake.queries if t in ("asset_instances", "asset_datapoints")]
+
+
+async def test_a_connection_moving_to_another_gateway_stops_and_writes_nothing_more():
+    fake = FakeIF(rows=_model())
+    c = collector(fake)
+    await start(c)
+    await until(lambda: fake.writes("measurements"))
+    task = c.connection_tasks["c1"]
+    await fake.deliver("connections", connection("c1", tsp=iso(5), gateway_id=2))
+    await settle(c)
+    await asyncio.wait({task}, timeout=1)
+    assert task.cancelled() and c.connection_tasks == {}
+    assert c.adapter.closed == ["c1"]
+    written = len(fake.written)
+    await asyncio.sleep(0.05)
+    await settle(c)
+    assert len(fake.written) == written
+    assert not any(row.get("deleted") for _, row in fake.written)
+    assert "a1" not in c.resolved and c._status == {}
+
+
+async def test_an_asset_moving_to_another_gateways_connection_is_let_go():
+    fake = FakeIF(rows={
+        "connections": [connection("c1")],
+        "asset_instances": [asset("a1"), asset("a2")],
+        "asset_datapoints": [datapoint("a1"), datapoint("a2")],
+    })
+    c = collector(fake)
+    await start(c)
+    await until(lambda: len(c.adapter.reads) >= 1)
+    await fake.deliver("connections", connection("c9", tsp=iso(2), gateway_id=2))
+    await fake.deliver("asset_instances", asset("a1", tsp=iso(3), connection_id="c9"))
+    await settle(c)
+    written = len([row for _, row in fake.written if row.get("asset_id") == "a1"])
+    provider = c._assets_provider("c1")
+    assert [entry["asset"]["asset_id"] for entry in await provider()] == ["a2"]
+    assert len(c.adapter.sessions) == 1  # the connection's session goes on
+    await stop(c)
+    assert len([row for _, row in fake.written if row.get("asset_id") == "a1"]) == written
+    assert "a1" not in c.resolved and "a1" not in c.asset_datapoints
+
+
+async def test_a_connection_moving_to_this_gateway_brings_its_assets():
+    fake = FakeIF(rows={
+        "connections": [connection("c1", gateway_id=2)],
+        "asset_instances": [asset("a1")],
+        "asset_datapoints": [datapoint()],
+    })
+    c = collector(fake)
+    await start(c)
+    assert c.connection_tasks == {}
+    await fake.deliver("connections", connection("c1", tsp=iso(5), gateway_id=1))
+    await settle(c)
+    (row,) = fake.writes("resolved_datapoints")
+    assert row["gateway_id"] == 1 and row["connection_id"] == "c1"
+    await until(lambda: fake.writes("measurements"))
+    await stop(c)
 
 
 # --------------------------------------------------------- gateway_settings
 
 
 async def test_no_settings_row_means_defaults():
-    fake = FakeIF()
-    c = _collector(fake, store_data=True)
+    c = collector(store_data=True)
     c._apply_buffer_size(5)
     await c.load_gateway_settings()
     assert c.settings == {}
@@ -209,8 +330,9 @@ async def test_no_settings_row_means_defaults():
 
 
 async def test_the_settings_row_read_at_startup_applies():
-    fake = FakeIF(rows={"gateway_settings": [_gw(_ms(1), store_data=False, buffer_size=20)]})
-    c = _collector(fake)
+    fake = FakeIF(rows={"gateway_settings": [{"tsp": ms(1), "gateway_id": 1,
+                                              "store_data": False, "buffer_size": 20}]})
+    c = collector(fake)
     await c.load_gateway_settings()
     assert c.settings["buffer_size"] == 20
     assert c.store_data is False and c._buffer.maxlen == 20
@@ -218,44 +340,44 @@ async def test_the_settings_row_read_at_startup_applies():
 
 async def test_the_settings_read_does_not_undo_a_newer_row():
     async def saved_meanwhile(fake):
-        await fake.deliver("gateway_settings", _gw(_iso(9), buffer_size=50))
+        await fake.deliver("gateway_settings", {"tsp": iso(9), "gateway_id": 1, "buffer_size": 50})
 
-    fake = FakeIF(rows={"gateway_settings": [_gw(_ms(1), buffer_size=20)]},
+    fake = FakeIF(rows={"gateway_settings": [{"tsp": ms(1), "gateway_id": 1, "buffer_size": 20}]},
                   during_read={"gateway_settings": saved_meanwhile})
-    c = _collector(fake)
+    c = collector(fake)
     await c.load_gateway_settings()
-    assert c.settings["buffer_size"] == 50
-    assert c._buffer.maxlen == 50
+    assert c.settings["buffer_size"] == 50 and c._buffer.maxlen == 50
     assert [row["buffer_size"] for row in c.adapter.settings] == [50]  # only the newer row
 
 
 async def test_a_live_settings_row_reaches_the_adapter_and_store_data():
     fake = FakeIF()
-    c = _collector(fake)
+    c = collector(fake)
     await c.load_gateway_settings()
-    c.store = DatapointStore(fake, 1, c.datapoints)
-    await fake.deliver("gateway_settings", _gw(_iso(3), store_data=False, iodd_autofetch=False))
-    assert c.store_data is False and c.store.store_data is False
+    await fake.deliver("gateway_settings", {"tsp": iso(3), "gateway_id": 1, "store_data": False,
+                                            "iodd_autofetch": False})
+    assert c.store_data is False
     assert c.adapter.settings == [c.settings]
-    assert c.adapter.settings[0]["iodd_autofetch"] is False
     # an older row (a late duplicate) changes nothing
-    await fake.deliver("gateway_settings", _gw(_iso(2), store_data=True))
+    await fake.deliver("gateway_settings", {"tsp": iso(2), "gateway_id": 1, "store_data": True})
     assert c.store_data is False and len(c.adapter.settings) == 1
 
 
 async def test_another_gateways_settings_are_ignored():
-    fake = FakeIF(rows={"gateway_settings": [_gw(_ms(1), gateway_id=2, buffer_size=5)]})
-    c = _collector(fake)
+    fake = FakeIF(rows={"gateway_settings": [{"tsp": ms(1), "gateway_id": 2, "buffer_size": 5}]})
+    c = collector(fake)
     await c.load_gateway_settings()
-    assert c.settings == {}
-    await fake.deliver("gateway_settings", _gw(_iso(2), gateway_id=2, buffer_size=5))
+    await fake.deliver("gateway_settings", {"tsp": iso(2), "gateway_id": 2, "buffer_size": 5})
     assert c.settings == {} and c.adapter.settings == []
     assert c._buffer.maxlen == DEFAULT_BUFFER_SIZE
 
 
-async def _started(fake):
+# --------------------------------------------------------------------- run
+
+
+async def _run(fake):
     """Run the collector's startup (background loops stubbed) and stop it."""
-    c = _collector(fake)
+    c = collector(fake)
 
     async def idle(*args):
         pass
@@ -265,232 +387,41 @@ async def _started(fake):
     task = asyncio.ensure_future(c.run())
     await asyncio.sleep(0.01)
     task.cancel()
+    await stop(c)
     return c
 
 
 async def test_run_applies_empty_settings_without_a_row():
-    c = await _started(FakeIF())
+    c = await _run(FakeIF())
     assert c.adapter.settings == [{}]
 
 
-async def test_run_applies_the_loaded_settings_row_once():
-    c = await _started(FakeIF(rows={"gateway_settings": [_gw(_ms(1), iodd_autofetch=False)]}))
-    assert len(c.adapter.settings) == 1
-    assert c.adapter.settings[0]["iodd_autofetch"] is False
-
-
-# ------------------------------------------------------- datapoint_settings
-
-
-async def test_a_settings_row_saved_during_the_read_is_not_lost():
-    async def saved_meanwhile(fake):
-        await fake.deliver("datapoint_settings", _setting("ai:9", _iso(5), enabled=False))
-
-    fake = FakeIF(rows={"datapoint_settings": [_setting("ai:1", _ms(1), enabled=True)]},
-                  during_read={"datapoint_settings": saved_meanwhile})
-    c = _collector(fake)
-    settings = await c.load_datapoint_settings()
-    assert sorted(settings) == [("A", "ai:1"), ("A", "ai:9")]
-
-
-async def test_an_older_read_never_replaces_a_newer_settings_event():
-    async def edited_meanwhile(fake):
-        await fake.deliver("datapoint_settings", _setting("ai:1", _iso(9), enabled=False))
-
-    fake = FakeIF(rows={"datapoint_settings": [_setting("ai:1", _ms(1), enabled=True)]},
-                  during_read={"datapoint_settings": edited_meanwhile})
-    c = _collector(fake)
-    await c.load_datapoint_settings()
-    assert c.datapoint_settings[("A", "ai:1")]["enabled"] is False
-
-
-async def test_the_same_settings_row_from_the_read_and_the_event_is_applied_once():
-    c = _collector(FakeIF())
-    assert c._apply_datapoint_settings_row(_setting("ai:1", _ms(3)))
-    assert not c._apply_datapoint_settings_row(_setting("ai:1", _iso(3)))
-    assert c._apply_datapoint_settings_row(_setting("ai:1", _iso(4)))
-
-
-async def test_other_gateways_datapoint_settings_are_ignored():
-    fake = FakeIF(rows={"datapoint_settings": [{**_setting("ai:1", _ms(1)), "gateway_id": 2}]})
-    c = _collector(fake)
-    await c.load_datapoint_settings()
-    await fake.deliver("datapoint_settings", {**_setting("ai:2", _iso(2)), "gateway_id": 2})
-    assert c.datapoint_settings == {}
-
-
-# ------------------------------------------------------------------ assets
-
-
-async def test_a_slow_older_asset_row_never_overrides_a_newer_one():
-    c = _collector(FakeIF())
-    configured = _record_configures(c, delay=0.01)
-    assets = []
-    older = asyncio.create_task(c._apply_asset_row(_asset(_ms(1), address="old"), assets))
-    await asyncio.sleep(0)  # the older row holds the lock and is discovering
-    await c._apply_asset_row(_asset(_iso(5), address="new"), assets)
-    await older
-    assert [a["address"] for a in configured] == ["old", "new"]
-
-
-async def test_an_older_asset_row_after_a_newer_one_is_dropped():
-    c = _collector(FakeIF())
-    configured = _record_configures(c)
-    assets = []
-    assert await c._apply_asset_row(_asset(_iso(5), address="new"), assets)
-    assert not await c._apply_asset_row(_asset(_ms(1), address="old"), assets)
-    assert [a["address"] for a in configured] == ["new"]
-
-
-async def test_a_deleting_row_stops_the_asset():
-    c = _collector(FakeIF())
-    _record_configures(c)
-    stopped = []
-    c.stop_asset_task = stopped.append
-    assets = [_asset(_ms(1))]
-    assert await c._apply_asset_row(_asset(_iso(5), deleted=True), assets)
-    assert assets == [] and stopped == ["A"]
-
-
-def _with_catalog(c, fake, store_data=True):
-    c.datapoints[:] = [
-        {"tsp": _ms(1), "gateway_id": 1, "asset_name": "A", "datapoint_id": "t", "name": "T"},
-        {"tsp": _ms(1), "gateway_id": 1, "asset_name": "A", "datapoint_id": "p", "name": "P"},
-        {"tsp": _ms(1), "gateway_id": 1, "asset_name": "B", "datapoint_id": "t", "name": "T"},
-    ]
-    c.store_data = store_data
-    c.store = DatapointStore(fake, 1, c.datapoints, store_data=store_data)
-
-
-async def test_a_deleted_asset_soft_deletes_its_catalog_rows():
+async def test_run_without_connections_says_so_once():
     fake = FakeIF()
-    c = _collector(fake)
-    _with_catalog(c, fake)
-    await c._apply_asset_row(_asset(_iso(5), deleted=True), [])
-    catalog = [row for table, row in fake.written if table == "datapoints"]
-    assert sorted(row["datapoint_id"] for row in catalog) == ["p", "t"]
-    assert all(row["deleted"] is True and row["asset_name"] == "A" for row in catalog)
-    assert [(row["asset_name"], row["datapoint_id"]) for row in c.datapoints] == [("B", "t")]
+    await _run(fake)
+    infos = [r for r in fake.reported if r[1] == "info"]
+    assert len(infos) == 1 and "add a connection and an asset" in infos[0][2]
 
 
-async def test_a_deleted_asset_writes_no_catalog_rows_when_forward_only():
-    fake = FakeIF()
-    c = _collector(fake)
-    _with_catalog(c, fake, store_data=False)
-    await c._apply_asset_row(_asset(_iso(5), deleted=True), [])
-    assert [t for t, _ in fake.written if t == "datapoints"] == []
-    assert [row["asset_name"] for row in c.datapoints] == ["B"]
+async def test_run_starts_the_connections():
+    fake = FakeIF(rows=_model())
+    c = await _run(fake)
+    assert fake.writes("resolved_datapoints") and c.adapter.sessions
+    assert not [r for r in fake.reported if r[1] == "info"]
 
 
-async def test_an_asset_deleted_while_the_gateway_was_down_loses_its_catalog_at_startup():
-    fake = FakeIF(rows={"assets": [_asset(_ms(1), "A", deleted=True), _asset(_ms(1), "B")]})
-    c = _collector(fake)
-    _record_configures(c)
-    _with_catalog(c, fake)
-    await c.load_asset_configs()
-    catalog = [row for table, row in fake.written if table == "datapoints"]
-    assert sorted(row["datapoint_id"] for row in catalog) == ["p", "t"]
-    assert {row["asset_name"] for row in catalog} == {"A"}
-
-
-# ------------------------------------------------------- incomplete assets
-
-
-async def test_incomplete_asset_rows_are_skipped_and_never_written():
-    fake = FakeIF(rows={"assets": [
-        _asset(_ms(1), ""),                                 # own, no name
-        {"tsp": _ms(1), "gateway_id": None, "asset_name": "X"},  # no gateway
-        _asset(_ms(1), "OK"),
-    ]})
-    c = _collector(fake)
-    configured = _record_configures(c)
-    await c.load_asset_configs()
-    assert [a["asset_name"] for a in configured] == ["OK"]
-    assert [t for t, _ in fake.written if t == "assets"] == []
+@pytest.mark.parametrize("table", ["asset_instances", "asset_datapoints"])
+async def test_a_refused_read_is_retried_and_reported_once(table, fast_sleep):
+    fake = FakeIF(rows=_model())
+    fake.fail_reads.add(table)
+    c = collector(fake)
+    await c.load_own_rows()
+    await c.follow_asset_model()
+    c._ready = True
+    c._request_reconcile()
+    await until(lambda: len([q for q in fake.queries if q[0] == table]) >= 3)
+    fake.fail_reads.clear()
+    await until(lambda: "c1" in c.connection_tasks)
+    await stop(c)
     warnings = [r for r in fake.reported if r[1] == "warn"]
-    assert len(warnings) == 2
-    assert all("delete it on the board" in user for _, _, user in warnings)
-
-
-async def test_an_incomplete_row_is_reported_once():
-    fake = FakeIF(rows={"assets": [{"tsp": _ms(1), "gateway_id": None, "asset_name": "X"}]})
-    c = _collector(fake)
-    _record_configures(c)
-    await c.load_asset_configs()
-    await fake.deliver("assets", {"tsp": _iso(2), "gateway_id": None, "asset_name": "X"})
-    await fake.deliver("assets", {"tsp": _iso(3), "gateway_id": 1, "asset_name": " "})
-    await fake.deliver("assets", {"tsp": _iso(4), "gateway_id": 1, "asset_name": ""})
-    warnings = [r for r in fake.reported if r[1] == "warn"]
-    assert len(warnings) == 2  # the gateway-less row and this gateway's nameless row
-
-
-async def test_another_gateways_nameless_row_is_theirs_to_report():
-    fake = FakeIF(rows={"assets": [_asset(_ms(1), "", gateway_id=2)]})
-    c = _collector(fake)
-    _record_configures(c)
-    await c.load_asset_configs()
-    assert [r for r in fake.reported if r[1] == "warn"] == []
-
-
-async def test_a_deleted_incomplete_row_is_not_reported():
-    fake = FakeIF()
-    c = _collector(fake)
-    _record_configures(c)
-    await c.load_asset_configs()
-    await fake.deliver("assets", {"tsp": _iso(2), "gateway_id": None, "asset_name": "X",
-                                  "deleted": True})
-    assert [r for r in fake.reported if r[1] == "warn"] == []
-
-
-async def test_the_core_has_no_asset_writer():
-    assert not hasattr(Collector, "soft_delete_asset")
-
-
-async def test_assets_are_read_per_gateway_and_rows_without_one_separately():
-    fake = FakeIF()
-    c = _collector(fake)
-    _record_configures(c)
-    reads = []
-    real = fake.getHistory
-
-    async def get_history(table, params):
-        reads.append((table, params))
-        return await real(table, params)
-
-    fake.getHistory = get_history
-    await c.load_asset_configs()
-    own, orphans = [params for table, params in reads if table == "assets"]
-    assert {"column": "gateway_id", "operator": "=", "value": 1} in own["filterAnd"]
-    assert own["limit"] == 10000
-    assert {"column": "gateway_id", "operator": "IS NULL"} in orphans["filterAnd"]
-
-
-async def test_a_refused_read_of_rows_without_a_gateway_does_not_stop_startup():
-    fake = FakeIF(rows={"assets": [_asset(_ms(1))]})
-    c = _collector(fake)
-    configured = _record_configures(c)
-    real = fake.getHistory
-
-    async def get_history(table, params):
-        if any(f.get("operator") == "IS NULL" for f in params["filterAnd"]):
-            raise RuntimeError("operator not supported")
-        return await real(table, params)
-
-    fake.getHistory = get_history
-    await c.load_asset_configs()
-    assert [a["asset_name"] for a in configured] == ["A"]
-
-
-async def test_a_stale_deleted_row_at_startup_keeps_the_catalog_of_a_newer_live_asset():
-    # The subscription applies a live row while the read still returns the
-    # older deleting row: the catalog must stay.
-    async def store_live_row(fake):
-        await fake.deliver("assets", _asset(_iso(2)))
-
-    fake = FakeIF(rows={"assets": [_asset(_ms(1), deleted=True)]},
-                  during_read={"assets": store_live_row})
-    c = _collector(fake)
-    _record_configures(c)
-    c.store = DatapointStore(fake, 1, [_dp("t", _ms(0))])
-    await c.load_asset_configs()
-    assert not [row for table, row in fake.written if table == "datapoints"]
+    assert len(warnings) == 1 and "keeps trying" in warnings[0][2]

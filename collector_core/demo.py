@@ -71,7 +71,7 @@ class DemoSignal:
     for that session's lifetime — a fresh instance restarts every signal at its
     expected value.
 
-    ``value(datapoint)`` reads the datapoint's ``demo_value`` /
+    ``value(datapoint)`` reads the resolved row's ``demo_value`` /
     ``demo_variance`` and returns the next reading:
 
     - numeric ``demo_value`` — a float wandering within ``demo_value`` +-
@@ -90,8 +90,10 @@ class DemoSignal:
         self._state = {}
 
     def value(self, datapoint):
-        """Next synthetic reading for one datapoint dict."""
-        key = datapoint.get("id")
+        """Next synthetic reading for one resolved datapoint row. The walk is
+        kept per ``asset_id`` and ``datapoint_id``, so the same datapoint of
+        two assets on one session wanders on its own."""
+        key = (datapoint.get("asset_id"), datapoint.get("datapoint_id"))
         expected = datapoint.get("demo_value")
         variance = _as_number(datapoint.get("demo_variance"))
         boolean = _as_bool(expected)

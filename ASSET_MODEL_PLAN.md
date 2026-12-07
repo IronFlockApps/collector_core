@@ -326,6 +326,62 @@ installs.
 - **Status:** `asset_status` is per asset. A dropped connection sets all of
   its assets offline.
 
+### The protocol seam in 4.0
+
+Proposed on 2026-12-07 for WP-1.1; it replaces the seam of v3
+(`ARCHITECTURE.md`, "The protocol seam"). The rule behind it: the core owns
+the datapoint list, the adapter owns the wire.
+
+| v3 | 4.0 |
+| --- | --- |
+| `create_session(asset)`, one session and one task per asset | `create_session(connection)`, one session and one task per connection |
+| `prepare_datapoints(asset, store)` returns the list and writes the catalog through `DatapointStore` | gone. The core resolves the list and writes `resolved_datapoints`. An adapter that finds datapoints on the device implements `discover_datapoints(connection, asset)` and only returns them |
+| `resolve_each_cycle` | gone. The core resolves when a followed row changes, and discovers again when a session raises `DatapointsChanged` |
+| `read_values(datapoints)` returns `{datapoint_id: raw}` | `read_values(assets)` returns `{asset_id: {datapoint_id: raw}}` |
+| `stream(datapoints_provider, interval)` yields `(datapoints, raw)` | `stream(assets_provider, interval)` yields `{asset_id: {datapoint_id: raw}}` |
+| a datapoint dict has `id`, `name`, `units` and private keys | a datapoint dict is the resolved row: `datapoint_id`, `name`, `unit`, `data_type`, `scale`, `address`, `protocol`, and the rest |
+| `format_value(asset, datapoint, raw)`, `make_entry(...)` | unchanged in shape; `asset` is the `asset_instances` row. `make_entry` still writes `units` into `measurements.data` |
+
+- **What a session gets.** `assets` is a list of
+  `{"asset": <asset_instances row>, "datapoints": [<resolved rows>]}`, one
+  entry per running asset of the connection. The session may combine the
+  reads of all of them (one Modbus request plan for a whole RTU line).
+- **One asset fails, the others do not.** In the result, an asset's value may
+  be an exception instead of a dict (`{asset_id: DeviceReadError(...)}`): the
+  core sets that asset offline with the error's text and keeps the others
+  online. An asset missing from the result had no reading in this cycle. An
+  exception raised by `read_values` or `stream` means the connection failed:
+  every asset on it goes offline and the session is rebuilt after one
+  interval, as in v3.
+- **Demo mode.** A connection with `demo_mode` gets a session but no I/O; the
+  core paces `demo_values(datapoints)` per asset, as in v3.
+- **Pausing.** A paused connection has no task. A paused asset is left out of
+  `assets` and gets the status `paused`.
+- **Status rows.** The core writes `asset_status` per asset, with `asset_name`,
+  `gateway_id` and `connection_id`.
+- **What stays.** `apply_settings`, `start_background`, `demo_signal`,
+  `close`, the error classes, the offline buffer, the keep-alive of rows the
+  gateway owns, transform refreshes and gateway registration.
+- **Order of work.** WP-1.1 builds the seam, following the new tables and the
+  writes, with the list of an asset taken from its own `asset_datapoints`
+  rows only. WP-1.2 adds the type, discovery and address parameters to the
+  resolver. WP-1.3 adds the migration.
+
+Built on 2026-12-07 (WP-1.1), with four differences from the proposal:
+
+- `assets` holds only running assets that have at least one datapoint, and a
+  connection has a task only while it has such an asset. There is nothing to
+  read for the others.
+- The provider returns the assets as they are at each call. A changed list
+  does not rebuild the session; a push session calls the provider per window
+  and subscribes again, or raises `DatapointsChanged`. A newer `connections`
+  row always rebuilds the session.
+- `DatapointsChanged` opens a new session at once, without discovery, until
+  WP-1.2 wires `discover_datapoints` in. The hook is async.
+- An error while the core turns one asset's reading into entries
+  (`format_value`, `make_entry`) sets only that asset offline, like an
+  exception as its value.
+
 ## Affected apps
 
 Checked on 2026-12-07 in the ironflock-apps workspace. The milestones in
