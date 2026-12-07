@@ -1,7 +1,7 @@
 """The resolved datapoint list and the asset state the gateway writes.
 
-The resolver is a pure function over rows; in this version an asset's list is
-its own live rows in ``asset_datapoints``. The core writes a
+The resolver is a pure function over rows (its sources are tested in
+test_resolver.py and test_discovery.py). The core writes a
 ``resolved_datapoints`` row only when it changed, a deleted row for a
 datapoint that left the list, and ``asset_status`` per asset on transitions
 and when the name, the connection or the resolver's message changed.
@@ -35,14 +35,15 @@ def _model():
 # ---------------------------------------------------------------- resolver
 
 
-def test_an_assets_list_is_its_own_live_rows():
+def test_an_untyped_assets_list_is_its_own_live_rows():
     rows = {
         "t": {"asset_id": "a1", "datapoint_id": "t", "name": "Temp", "unit": "C", "scale": 0.1,
               "values": {"0": "off"}, "protocol": {"word_order": "big"}, "address": "DB1.DBW0",
               "change_detection": None, "configured_by": "board", "tsp": ms(1)},
         "gone": {"asset_id": "a1", "datapoint_id": "gone", "deleted": True},
     }
-    result = resolver.resolve({"asset_id": "a1", "asset_type_id": "T"}, rows,
+    # Type rows are there, but the asset has no type.
+    result = resolver.resolve({"asset_id": "a1", "asset_type_id": None}, rows,
                               types={"T": {"asset_type_id": "T"}},
                               type_datapoints={"T": {"x": {"datapoint_id": "x"}}})
     assert result.detail == "" and list(result.datapoints) == ["t"]

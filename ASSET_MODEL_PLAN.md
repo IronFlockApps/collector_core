@@ -382,6 +382,11 @@ Built on 2026-12-07 (WP-1.1), with four differences from the proposal:
   (`format_value`, `make_entry`) sets only that asset offline, like an
   exception as its value.
 
+Built on 2026-12-07 (WP-1.2), with one difference from "Required changes":
+the address parameters are filled in after the asset's own rows are applied,
+not before, because the contract lets an `asset_datapoints` address use them
+too.
+
 ## Affected apps
 
 Checked on 2026-12-07 in the ironflock-apps workspace. The milestones in

@@ -30,7 +30,12 @@ from contextlib import aclosing
 from datetime import datetime, timezone
 
 from collector_core import resolver
-from collector_core.adapter import PLATFORM_COLUMNS, DatapointsChanged, emit_error
+from collector_core.adapter import (
+    PLATFORM_COLUMNS,
+    DatapointsChanged,
+    ProtocolAdapter,
+    emit_error,
+)
 from collector_core.errors import CollectorError
 from collector_core.resolver import is_deleted
 from collector_core.storable import storable
@@ -104,6 +109,11 @@ TASK_STOP_TIMEOUT = 10
 # How long the core waits before it applies the configuration again after a
 # pass failed (a read refused while the link is down), in seconds.
 RECONCILE_RETRY = 15
+
+# How long a session that raised DatapointsChanged waits for the discovery
+# of its assets before it opens again (seconds). A discovery that takes longer
+# goes on, and its result reaches the session through the provider.
+DISCOVERY_WAIT = 30
 
 # The board-written tables of the asset model the core follows, with the
 # columns that key their rows (maintainLatestFlagFor).
@@ -343,6 +353,20 @@ class Collector:
         # resolver last said about the asset's list.
         self._status: dict[str, dict] = {}
         self._resolve_detail: dict[str, str] = {}
+        # Discovery (adapter.discover_datapoints), per asset this gateway
+        # runs: the list found last, the assets whose first discovery since
+        # the start has finished, the text of the last failed discovery, what
+        # the last discovery was started for (the connection row and the
+        # address parameters), the running discovery tasks, the tasks waiting
+        # to try again, and one lock per connection, so the discoveries of
+        # one connection run one after the other.
+        self._discovered: dict[str, list] = {}
+        self._discovery_done: set = set()
+        self._discovery_errors: dict[str, str] = {}
+        self._discovery_keys: dict[str, tuple] = {}
+        self._discovery_tasks: dict[str, asyncio.Task] = {}
+        self._discovery_waiting: set = set()
+        self._discovery_locks: dict[str, asyncio.Lock] = {}
         # (table, key) -> epoch seconds of the last write of a row the
         # gateway owns, for the keep-alive (REASSERT_AFTER).
         self._written_at: dict[tuple, float] = {}
@@ -926,6 +950,10 @@ class Collector:
            resolver's message changed.
         5. Start, restart (newer connection row) or stop the collection task
            of each connection.
+        6. Start the discovery of each asset that began to run, or whose
+           connection row or address parameters changed (see
+           :meth:`_sync_discovery`). Discovery runs outside this pass and
+           asks for another one when it ends.
         """
         async with self._reconcile_lock:
             self._dirty = False
@@ -942,6 +970,7 @@ class Collector:
             for asset_id, asset in owned.items():
                 await self._sync_status(asset_id, asset, own[asset["connection_id"]])
             self._sync_tasks(own, owned)
+            self._sync_discovery(owned)
 
     async def _load_missing_rows(self):
         """Step 1 of :meth:`reconcile`, repeated until nothing is missing
@@ -1026,6 +1055,10 @@ class Collector:
         self._status.pop(asset_id, None)
         self._resolve_detail.pop(asset_id, None)
         self._offline_by_asset.discard(asset_id)
+        self._stop_discovery(asset_id)
+        self._discovered.pop(asset_id, None)
+        self._discovery_done.discard(asset_id)
+        self._discovery_errors.pop(asset_id, None)
         for key in list(self._written_at):
             table, entity = key
             if entity == asset_id or (table == RESOLVED and entity[0] == asset_id):
@@ -1040,20 +1073,22 @@ class Collector:
         """Resolve one asset's list and write the rows that changed.
 
         When the resolver cannot build the list, the last list stays in use
-        and its message goes to ``asset_status.resolve_detail``. A datapoint
-        whose row changed starts a new change-detection baseline."""
+        and its message goes to ``asset_status.resolve_detail``, followed by
+        the error of a failed discovery. A datapoint whose row changed starts
+        a new change-detection baseline."""
         try:
             result = resolver.resolve(
                 asset,
                 self.asset_datapoints.get(asset_id, {}),
                 types=self.asset_types,
                 type_datapoints=self.asset_type_datapoints,
-                discovered=None,
+                discovered=self._discovered_for(asset_id),
             )
         except Exception as e:
             traceback.print_exc()
             result = resolver.Resolution(None, f"The datapoint list could not be built: {e}")
-        self._resolve_detail[asset_id] = str(result.detail or "")
+        details = (str(result.detail or ""), self._discovery_errors.get(asset_id, ""))
+        self._resolve_detail[asset_id] = " ".join(text for text in details if text)
         current = self.resolved.setdefault(asset_id, {})
         if result.datapoints is None:
             return
@@ -1094,6 +1129,171 @@ class Collector:
             self._written_at.pop((RESOLVED, (asset_id, row["datapoint_id"])), None)
             await self._send(RESOLVED, {**row, "deleted": True, "tsp": stamp})
         print(f"asset {asset_id}: {len(changed)} resolved datapoint(s) written, {len(gone)} removed")
+
+    # ------------------------------------------------------------- discovery
+
+    def _adapter_discovers(self):
+        """Whether the adapter overrides ``discover_datapoints``. An adapter
+        that does not is never asked, and costs nothing."""
+        method = getattr(self.adapter, "discover_datapoints", None)
+        return getattr(method, "__func__", method) is not ProtocolAdapter.discover_datapoints
+
+    def _discovered_for(self, asset_id):
+        """The discovered list the resolver gets for an asset: None when the
+        adapter does not discover; the list found last once the first
+        discovery since the start has finished; until then the asset's own
+        resolved rows with ``source: "discovered"``, so a restart writes
+        nothing for them."""
+        if not self._adapter_discovers():
+            return None
+        if asset_id in self._discovery_done:
+            return self._discovered.get(asset_id, [])
+        return resolver.restore_discovered((self.resolved.get(asset_id) or {}).values())
+
+    def _discovery_target(self, asset_id):
+        """``(connection, asset)`` rows for discovering an asset now, or None
+        when it is not running on a connection of this gateway, the
+        connection is in demo mode (there is no device) or either is
+        paused."""
+        if not self._owns(asset_id):
+            return None
+        asset = self.asset_instances[asset_id]
+        connection = self.connections[asset["connection_id"]]
+        if (
+            is_deleted(connection)
+            or not _enabled(connection)
+            or connection.get("demo_mode")
+            or not _enabled(asset)
+        ):
+            return None
+        return connection, asset
+
+    def _sync_discovery(self, owned):
+        """Step 6 of :meth:`reconcile`. An asset is discovered when it starts
+        to run on a connection, and again when its connection row changes
+        (which restarts the session) or its address parameters change.
+        Leaving the running assets (paused, demo mode, moved, deleted) stops
+        a discovery in progress; the list found last stays in use."""
+        if not self._adapter_discovers():
+            return
+        wanted = {}
+        for asset_id, asset in owned.items():
+            target = self._discovery_target(asset_id)
+            if target is not None:
+                wanted[asset_id] = (target[0], resolver.address_params(asset))
+        for asset_id in list(self._discovery_keys):
+            if asset_id not in wanted:
+                self._stop_discovery(asset_id)
+        for asset_id, key in wanted.items():
+            last = self._discovery_keys.get(asset_id)
+            if last is None or last[0] is not key[0] or _norm(last[1]) != _norm(key[1]):
+                self._discovery_keys[asset_id] = key
+                self._start_discovery(asset_id)
+
+    def _start_discovery(self, asset_id):
+        """Discover the asset in the background, replacing a discovery of it
+        that is still running or waiting. Returns the task."""
+        previous = self._discovery_tasks.pop(asset_id, None)
+        if previous is not None:
+            previous.cancel()
+        task = asyncio.ensure_future(self._discover(asset_id))
+        self._discovery_tasks[asset_id] = task
+
+        def done(finished, asset_id=asset_id):
+            if self._discovery_tasks.get(asset_id) is finished:
+                del self._discovery_tasks[asset_id]
+
+        task.add_done_callback(done)
+        return task
+
+    def _stop_discovery(self, asset_id):
+        self._discovery_keys.pop(asset_id, None)
+        task = self._discovery_tasks.pop(asset_id, None)
+        if task is not None:
+            task.cancel()
+
+    def _has_task(self, connection_id):
+        task = self.connection_tasks.get(connection_id)
+        return task is not None and not task.done()
+
+    async def _discover(self, asset_id):
+        """Ask the adapter for the asset's datapoints and keep what it found,
+        then apply the configuration again.
+
+        A discovery that raises keeps the list found before; its text goes
+        to ``resolve_detail`` and it is tried again when the connection's
+        session next starts. While the connection has no task (none of its
+        assets has a datapoint yet), the discovery tries again after one
+        collect interval by itself."""
+        while True:
+            target = self._discovery_target(asset_id)
+            if target is None:
+                return
+            connection_id = target[0].get("connection_id")
+            lock = self._discovery_locks.setdefault(connection_id, asyncio.Lock())
+            async with lock:
+                target = self._discovery_target(asset_id)
+                if target is None:
+                    return
+                connection, asset = target
+                try:
+                    found = await self.adapter.discover_datapoints(connection, asset)
+                    if found is None:
+                        found = []
+                    if not isinstance(found, (list, tuple)):
+                        raise TypeError(
+                            f"discover_datapoints returned {type(found).__name__}, not a list"
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    error = str(e) or type(e).__name__
+                    print(f"asset {asset_id}: discovery failed: {error}")
+                    self._discovery_errors[asset_id] = f"Discovery failed: {error}"
+                else:
+                    error = None
+                    self._discovered[asset_id] = list(found)
+                    self._discovery_done.add(asset_id)
+                    self._discovery_errors.pop(asset_id, None)
+                    print(f"asset {asset_id}: discovery found {len(found)} datapoint(s)")
+            self._request_reconcile()
+            if error is None or self._has_task(connection_id):
+                return
+            self._discovery_waiting.add(asset_id)
+            try:
+                await asyncio.sleep(_collect_interval(connection))
+            finally:
+                self._discovery_waiting.discard(asset_id)
+
+    def _retry_failed_discoveries(self, connection_id):
+        """A session of the connection starts: discover again every running
+        asset of it whose last discovery failed."""
+        if not self._adapter_discovers():
+            return
+        for asset_id, _ in self._running_assets(connection_id):
+            if asset_id in self._discovery_errors and (
+                asset_id not in self._discovery_tasks or asset_id in self._discovery_waiting
+            ):
+                self._start_discovery(asset_id)
+
+    async def _rediscover(self, connection_id):
+        """A session raised DatapointsChanged: discover every running asset
+        of the connection again and wait (up to DISCOVERY_WAIT) for the
+        discoveries and the pass that applies them, so the new session gets
+        the new lists."""
+        if not self._adapter_discovers():
+            return
+        tasks = [
+            self._start_discovery(asset_id)
+            for asset_id, _ in self._running_assets(connection_id)
+            if self._discovery_target(asset_id) is not None
+        ]
+        if not tasks:
+            return
+        await asyncio.wait(tasks, timeout=DISCOVERY_WAIT)
+        reconciler = self._reconciler
+        if reconciler is not None and not reconciler.done():
+            await asyncio.wait({reconciler}, timeout=DISCOVERY_WAIT)
 
     # ------------------------------------------------------------------ status
 
@@ -1251,16 +1451,28 @@ class Collector:
         consume its stream (or pace demo values), and on any failure close
         it, mark every running asset of the connection offline, back off one
         interval and start over. DatapointsChanged restarts without backoff
-        and without the offline status."""
+        and without the offline status, after the connection's assets were
+        discovered again.
+
+        Every session start (demo mode aside) also discovers again the
+        assets whose last discovery failed, in the background."""
         label = _label(connection, connection_id)
         interval = _collect_interval(connection)
         provider = self._assets_provider(connection_id)
+        demo = bool(connection.get("demo_mode"))
+        rediscover = False
         while True:
             backoff = interval
             session = None
+            if not demo:
+                if rediscover:
+                    rediscover = False
+                    await self._rediscover(connection_id)
+                else:
+                    self._retry_failed_discoveries(connection_id)
             try:
                 session = self.adapter.create_session(connection)
-                if connection.get("demo_mode"):
+                if demo:
                     # Core-paced demo loop: works for push protocols too,
                     # since no server-side subscription exists in demo mode.
                     while True:
@@ -1281,6 +1493,7 @@ class Collector:
             except DatapointsChanged:
                 print(f"connection {label}: datapoints changed, opening a new session")
                 backoff = 0
+                rediscover = True
             except Exception as e:
                 print(f"connection {label} error: {e}")
                 try:

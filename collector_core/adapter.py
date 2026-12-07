@@ -32,9 +32,10 @@ PLATFORM_COLUMNS = ("tsp", "latest_flag", "authid", "device_key")
 
 # Columns of a resolved datapoint row that say what demo mode should produce
 # for it, so synthetic data is plausible in context instead of uniform noise
-# (see collector_core.demo). They come from the asset's own rows in
-# asset_datapoints through the resolved list, so tuning a demo signal on the
-# board takes effect once the list is resolved again.
+# (see collector_core.demo). They come from the asset's type, from discovery
+# or from the asset's own rows in asset_datapoints, which override the type,
+# through the resolved list, so tuning a demo signal on the board takes effect
+# once the list is resolved again.
 #  - demo_value:    the value the reading should sit at, in ENGINEERING units.
 #                   A boolean makes it a state that rests there. Null/missing
 #                   keeps demo mode's historical 0..100 range.
@@ -73,9 +74,11 @@ class DatapointsChanged(Exception):
     when the set of available datapoints has changed at the source (IO-Link
     sensor hot-plug, OPC UA address-space change).
 
-    The core closes the session and opens a new one at once (no backoff), and
-    no asset goes offline. Sessions must raise this only on an actually
-    observed change, never speculatively, or the task spins on reopening.
+    The core discovers the connection's running assets again
+    (``ProtocolAdapter.discover_datapoints``), waits for that (up to
+    ``DISCOVERY_WAIT``) and opens a new session without backoff; no asset
+    goes offline. Sessions must raise this only on an actually observed
+    change, never speculatively, or the task spins on reopening.
     """
 
 
@@ -248,11 +251,27 @@ class ProtocolAdapter(ABC):
         """Return the datapoints found on the device for ``asset`` on
         ``connection`` (an MTConnect probe, a BACnet object list, an IODD).
 
-        Optional; the default finds nothing. Only adapters whose devices
-        describe themselves implement it, and it only returns datapoint dicts
-        in the shape of a resolved row (``datapoint_id`` and the datapoint
-        columns); the core merges them into the asset's list and writes them.
-        This version of the core does not call it yet.
+        Optional; the default finds nothing, and an adapter that does not
+        override it is never asked. An adapter whose devices describe
+        themselves returns a list of dicts with the contract's column names
+        (``datapoint_id``, ``name``, ``unit``, ``data_type``, ``address``,
+        ``protocol``, ...); entries without a ``datapoint_id`` are dropped.
+        The core merges them into the asset's list between the type's rows
+        and the asset's own rows (``source: "discovered"``), keeps at most
+        500 per asset and writes them. It does not write tables itself.
+
+        The core calls it when the asset starts to run on a connection, when
+        the connection's row or the asset's ``address_params`` change, and
+        after a session raised ``DatapointsChanged``; never in demo mode and
+        never for a paused asset. The discoveries of one connection run one
+        after the other, outside the collection task, while the session may
+        be open. An exception keeps the list found before; its text shows in
+        ``asset_status.resolve_detail``, and the core tries again when the
+        connection's session next starts.
+
+        ``{name}`` in ``address`` and in text values of ``protocol`` is an
+        address parameter, filled from the asset's ``address_params``: write
+        a literal brace in a discovered address as ``{{`` or ``}}``.
         """
         return []
 

@@ -171,8 +171,12 @@ connection follows the row.
   `deleted: true` on its resolved rows and a final `asset_status` row with
   `deleted: true`. Its readings stay. An asset deleted while the gateway was
   not running gets those rows at the next start.
-- `asset_type_id`, `parent_asset_id`, `address_params` and `description` are
-  carried to the resolver; this version's resolver does not use them yet.
+- **asset_type_id** — the asset's type, whose datapoints are the start of
+  its list. Empty means an asset without a type.
+- **address_params** — the values of the `{name}` placeholders in the
+  asset's addresses (see [Address parameters](#address-parameters)). A
+  change resolves the list again and discovers the asset again.
+- `parent_asset_id` and `description` are not used by the resolver.
 
 ### asset_types, asset_type_datapoints, asset_datapoints
 
@@ -182,24 +186,41 @@ gateway), and the `asset_datapoints` rows of the assets it serves. A change to
 any of them resolves the lists of the served assets again; only rows that
 changed are written (see [resolved_datapoints](#resolved_datapoints)).
 
+A type datapoint row with `deleted: true` is not in the list. An
+`asset_datapoints` row with `deleted: true` removes the asset's deviations
+from that datapoint, or the datapoint when only the asset has it; a datapoint
+of the type cannot be removed from one asset.
 `asset_datapoints.change_detection` makes a datapoint stored only on change.
-A row with `deleted: true` removes the datapoint from the asset's list.
 
 ### resolved_datapoints
 
 The complete datapoint list of every asset, written only by the gateway of
 the asset's connection. The resolver (`collector_core.resolver.resolve`) is a
 pure function over the rows the core follows: the asset row, its own
-`asset_datapoints` rows, the type tables and, later, what the adapter
-discovered. It returns the rows (`asset_id`, `datapoint_id`, the datapoint
-columns, `change_detection`, `source`) or "cannot be built" with a message.
+`asset_datapoints` rows, the type tables and what the adapter discovered. It
+returns the rows (`asset_id`, `datapoint_id`, the datapoint columns,
+`change_detection`, `source`) or "cannot be built" with a message.
 
-- **This version's resolver** builds an asset's list from its own live rows
-  in `asset_datapoints`, with `source: "asset"`. The type chain (merged from
-  the root down, `values` and `protocol` key by key), discovered datapoints
-  (`source: "discovered"`) and the `{name}` placeholders filled from
-  `address_params` are the next work package; the collector already hands
-  the resolver the type rows, so they need no change in the collector.
+- **Three sources, merged per datapoint.** In this order: the live rows of
+  the asset's type in `asset_type_datapoints`, what the adapter discovered
+  on the device for the asset (see [Discovery](#discovery)), and the asset's
+  own live rows in `asset_datapoints`. A later source overrides an earlier
+  one column by column; an empty column (null, absent or blank text) means
+  "as the earlier one says". `values` and `protocol` merge key by key, later
+  keys winning, whether they come as objects or as JSON text.
+  `change_detection` comes only from the asset's own row.
+- **source** is `type` when the type has the datapoint, else `discovered`
+  when discovery found it, else `asset`.
+- **The type.** Only the type's own rows are used; its `parent_type_id` is
+  not followed yet (`resolver.type_chain` returns the type alone). An asset
+  without a type has the discovered and its own datapoints. An asset whose
+  `asset_type_id` names a type that does not exist or was deleted cannot be
+  resolved; the message names the type id.
+- **Address parameters** are filled in after merging (see
+  [below](#address-parameters)).
+- **A change reaches every asset.** A change to any followed row resolves
+  every asset this gateway serves again, so a type row or a type datapoint
+  row reaches every asset of the type.
 - **Written on change only.** The core adds `gateway_id`, `connection_id`
   and `deleted: false` and writes a row only when it differs from the row in
   force (numbers compare by value, JSON by content). A datapoint that leaves
@@ -208,11 +229,76 @@ columns, `change_detection`, `source`) or "cannot be built" with a message.
 - **Read at startup.** The core reads its own latest rows (`gateway_id` is
   this gateway) before it resolves, so a restart writes nothing that did not
   change.
-- **A list that cannot be built** leaves the last list in use and writes the
-  resolver's message into `asset_status.resolve_detail`. An exception in the
-  resolver is reported the same way.
+- **A list that cannot be built** leaves the last list in use, so
+  collection goes on with it, and writes the resolver's message into
+  `asset_status.resolve_detail`. An exception in the resolver is reported
+  the same way. A list that was built may still come with a message (a cut
+  discovered list); the error of a failed discovery follows the resolver's
+  message.
 - **Output only.** No user and no app edits these rows. Boards and other apps
   read everything about a datapoint here and never resolve types.
+
+### Address parameters
+
+Machines of one type share their addresses; what differs per machine is a
+parameter of the asset. A type address `DB{db}.DBW0` resolves to `DB11.DBW0`
+on an asset with `address_params` `{"db": 11}` and to `DB12.DBW0` on one with
+`{"db": 12}`.
+
+- A placeholder is `{name}`, the name of lower-case letters, digits and
+  underscores. `{{` and `}}` are literal braces.
+- The resolver fills them after merging, as plain text, in `address` and in
+  the top-level text values of `protocol` (`{"slave_id": "{unit}"}`), and
+  nowhere else. So a placeholder may come from the type, from discovery or
+  from the asset's own row.
+- `address_params` is a JSON object of text and number values (an object or
+  JSON text). A whole number renders without a decimal point (`11`, not
+  `11.0`). There are no built-in parameters, and a parameter no address uses
+  is ignored.
+- A placeholder without a value, an invalid name, a single brace or a value
+  that is neither text nor a number makes the asset's list impossible to
+  build: the last list stays in use and `resolve_detail` names the datapoint
+  and the parameter.
+
+### Discovery
+
+An adapter whose devices describe themselves (an MTConnect probe, a BACnet
+object list, an IODD) overrides `discover_datapoints(connection, asset)` and
+returns the datapoints it found, as dicts with the contract's column names.
+The core keeps the result per asset in memory and hands it to the resolver as
+the second source. An adapter that does not override the method is never
+asked and costs nothing.
+
+- **When.** When an asset starts to run on a connection of this gateway
+  (first seen, resumed, moved here, its connection resumed or out of demo
+  mode), when its connection row changes (which restarts the session), when
+  its `address_params` change, and when a session raises
+  `DatapointsChanged`. Not for a connection in demo mode (there is no
+  device) and not for a paused asset; their last discovered list stays in
+  use. A rename or another change of the asset row does not discover again.
+- **Outside the reconcile pass.** Each discovery is a background task. The
+  discoveries of one connection run one after the other, but next to the
+  connection's session. When one ends, the core applies the configuration
+  again, which resolves the asset with the new list and writes what changed.
+- **Cap.** An asset keeps at most 500 discovered datapoints
+  (`resolver.DISCOVERED_LIMIT`), the first ones in the adapter's order.
+  Discovered datapoints the type also defines and the asset's own datapoints
+  do not count. When the list is cut, `resolve_detail` says how many were
+  found and that 500 were kept. Entries without a `datapoint_id` are
+  dropped.
+- **Failure.** A discovery that raises keeps the list found before, and its
+  text goes into `resolve_detail` ("Discovery failed: ..."). It is tried
+  again when the connection's session next starts. While the connection has
+  no task (none of its assets has a datapoint yet), it is tried again after
+  one collect interval. It never takes the connection's collection down, and
+  it raises no toast.
+- **After a restart.** Until the first discovery of an asset has finished,
+  its own latest resolved rows with `source: "discovered"` (read at startup)
+  stand in for the discovered list, so a restart writes nothing for them.
+- **DatapointsChanged.** The core closes the session, discovers every
+  running asset of the connection again and waits for that and the pass
+  that applies it (up to `DISCOVERY_WAIT`, 30 s) before it opens the new
+  session, so the new session gets the new lists.
 
 ### asset_status
 
@@ -351,7 +437,7 @@ The first start on 4.0 will migrate a gateway's rows of `assets` and
 |---|---|
 | `create_session(asset)`, one session and one task per asset | `create_session(connection)`, one session and one task per connection |
 | `prepare_datapoints(asset, store)`, `DatapointStore` | gone; the core resolves the list and writes `resolved_datapoints`. `discover_datapoints(connection, asset)` returns what a device describes |
-| `resolve_each_cycle` | gone; the core resolves when a followed row changes |
+| `resolve_each_cycle` | gone; the core resolves when a followed row changes, and discovers again when a session raises `DatapointsChanged` |
 | `read_values(datapoints)` returns `{datapoint_id: raw}` | `read_values(assets)` returns `{asset_id: {datapoint_id: raw}}` |
 | `stream(datapoints_provider, interval)` yields `(datapoints, raw)` | `stream(assets_provider, interval)` yields `{asset_id: {datapoint_id: raw}}` |
 | a datapoint dict has `id`, `name`, `units` | a datapoint dict is the resolved row: `datapoint_id`, `name`, `unit`, `data_type`, `scale`, `address`, `protocol`, ... |
@@ -363,7 +449,7 @@ The first start on 4.0 will migrate a gateway's rows of `assets` and
 | `create_session(connection)` | abstract | Create the session of one connection (the `connections` row with the app's columns). **No I/O in constructors** — sessions are also created in demo mode. A failure counts as a failed connection |
 | `format_value(asset, datapoint, raw)` | abstract | Raw protocol value → scalar for `value`. `asset` is the `asset_instances` row, `datapoint` the resolved row |
 | `make_entry(asset, datapoint, raw)` | overridable | Build the full measurements entry, `{name, units, value}` by default (`units` from the row's `unit`, `name` falls back to the `datapoint_id`); the hook for per-reading quality/timestamps and live metadata |
-| `discover_datapoints(connection, asset)` | overridable, async | Return the datapoints a device describes (an MTConnect probe, a BACnet object list, an IODD) as resolved-row dicts. Default: `[]`. This version does not call it yet |
+| `discover_datapoints(connection, asset)` | overridable, async | Return the datapoints a device describes (an MTConnect probe, a BACnet object list, an IODD) as dicts with the contract's column names (`datapoint_id`, `name`, `unit`, `address`, `protocol`, ...); a literal brace in a text the core fills is written `{{` or `}}`. Default: `[]`, and the core never calls an adapter that does not override it. See [Discovery](#discovery) |
 | `apply_settings(settings_row)` | overridable | Consume this gateway's `gateway_settings` row (`{}` without one); called before the connections start and on every newer row |
 | `start_background(collector)` | overridable | Spawn protocol background work (network discovery that writes a connection and an asset for a device it found) |
 
@@ -396,10 +482,10 @@ Failures:
   restarts. A stream that returns restarts the same way, without the offline
   state.
 - `DatapointsChanged` may be raised when the source's datapoint set changed
-  (IO-Link hot-plug, OPC UA namespace change): the core closes the session
-  and opens a new one at once, and no asset goes offline. Raise only on an
-  actually observed change. This version does not run discovery again on
-  it; that comes with the resolver's discovered datapoints.
+  (IO-Link hot-plug, OPC UA namespace change): the core closes the session,
+  discovers the connection's running assets again (up to `DISCOVERY_WAIT`,
+  see [Discovery](#discovery)) and opens a new one without backoff, and no
+  asset goes offline. Raise only on an actually observed change.
 
 Stream contract details:
 
@@ -434,8 +520,11 @@ values from their `demo_value` / `demo_variance`:
   chance of blipping out of the state. Null means ±10 % of `demo_value`;
   both null mean the 0–100 range.
 
-In this version the demo columns come from the asset's own rows in
-`asset_datapoints`, through its resolved list.
+The demo columns come through the asset's resolved list: from its type,
+from discovery, or from its own rows in `asset_datapoints`, which override
+them. So several assets of one type on a demo connection all produce every
+datapoint of the type, each with the type's demo columns unless its own row
+says otherwise.
 
 `collector_core.demo.DemoSignal` turns them into a **mean-reverting random
 walk**: each sample steps from the previous one and is pulled back towards

@@ -192,10 +192,14 @@ async def until(predicate, steps=500):
 
 
 async def stop(c):
-    """Cancel the connection tasks and wait for their sessions to close."""
+    """Cancel the connection tasks and the discoveries, and wait for the
+    sessions to close."""
     tasks = list(c.connection_tasks.values())
     for connection_id in list(c.connection_tasks):
         c.stop_connection_task(connection_id)
+    for task in list(c._discovery_tasks.values()):
+        task.cancel()
+        tasks.append(task)
     if tasks:
         await asyncio.wait(tasks, timeout=1)
     await settle(c)
@@ -226,3 +230,11 @@ def asset(aid="a1", tsp=None, connection_id="c1", **extra):
 def datapoint(aid="a1", dp="t", tsp=None, **extra):
     return {"tsp": tsp or ms(1), "asset_id": aid, "datapoint_id": dp,
             "name": dp.upper(), "unit": "C", **extra}
+
+
+def asset_type(tid="T", tsp=None, **extra):
+    return {"tsp": tsp or ms(1), "asset_type_id": tid, "name": tid, **extra}
+
+
+def type_datapoint(tid="T", dp="t", tsp=None, **extra):
+    return {"tsp": tsp or ms(1), "asset_type_id": tid, "datapoint_id": dp, **extra}
