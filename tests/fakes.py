@@ -4,7 +4,9 @@
 board's as well as the gateway's, and answers ``getHistory`` the way the data
 backend does: the ``latest`` marker keeps the last row of every entity (by the
 table's key columns), then the predicates filter. ``deliver`` stores a row and
-calls the table's subscription handler, like a row the board saves.
+calls the table's subscription handlers, like a row the board saves. A row a
+gateway writes to a table it subscribed to comes back the same way (``echo``).
+Several collectors may share one ``FakeIF``, as the gateways of one project.
 """
 
 import asyncio
@@ -22,6 +24,10 @@ KEYS = {
     "asset_datapoints": ("asset_id", "datapoint_id"),
     "resolved_datapoints": ("asset_id", "datapoint_id"),
     "asset_status": ("asset_id",),
+    # the tables of v3, which the migration reads
+    "assets": ("gateway_id", "asset_name"),
+    "datapoints": ("gateway_id", "asset_name", "datapoint_id"),
+    "datapoint_settings": ("gateway_id", "asset_name", "datapoint_id"),
 }
 
 _real_sleep = asyncio.sleep
@@ -49,14 +55,23 @@ class FakeIF:
         self.written = []
         self.reported = []
         self.fail_reads = set()
+        # Writes: the tables that refuse a write, and the number of rows
+        # still accepted before every write is refused (None: no limit).
+        self.fail_writes = set()
+        self.rows_until_refused = None
+        # Whether a written row of a subscribed table is delivered to its
+        # handler, as the platform does.
+        self.echo = True
 
     # ----------------------------------------------------------- the board
 
     async def deliver(self, table, row):
-        """The board saves a row: stored, then the subscription fires."""
+        """The board saves a row: stored, then the subscriptions fire."""
         self.rows.setdefault(table, []).append(row)
-        handler = self.handlers.get(table)
-        if handler is not None:
+        await self._fire(table, row)
+
+    async def _fire(self, table, row):
+        for handler in list(self.handlers.get(table, ())):
             result = handler(row)
             if asyncio.iscoroutine(result):
                 await result
@@ -65,7 +80,7 @@ class FakeIF:
 
     async def subscribe_to_table(self, table, handler):
         self.log.append(("subscribe", table))
-        self.handlers[table] = handler
+        self.handlers.setdefault(table, []).append(handler)
 
     async def getHistory(self, table, params):
         self.log.append(("read", table))
@@ -89,8 +104,16 @@ class FakeIF:
         return rows[: params.get("limit", 10000)]
 
     async def append_to_table(self, table, row):
+        if table in self.fail_writes:
+            raise RuntimeError(f"write to {table} refused")
+        if self.rows_until_refused is not None:
+            if self.rows_until_refused <= 0:
+                raise RuntimeError(f"write to {table} refused")
+            self.rows_until_refused -= 1
         self.written.append((table, row))
         self.rows.setdefault(table, []).append(row)
+        if self.echo:
+            await self._fire(table, row)
 
     async def append_rows_to_table(self, table, rows):
         for row in rows:
@@ -159,6 +182,7 @@ async def start(c):
     """The asset-model part of ``Collector.run``."""
     await c.load_own_rows()
     await c.follow_asset_model()
+    await c._migrate_at_start()
     c._ready = True
     await c.reconcile()
     await settle(c)
@@ -192,11 +216,14 @@ async def until(predicate, steps=500):
 
 
 async def stop(c):
-    """Cancel the connection tasks and the discoveries, and wait for the
-    sessions to close."""
+    """Cancel the connection tasks, the discoveries and a waiting migration,
+    and wait for the sessions to close."""
     tasks = list(c.connection_tasks.values())
     for connection_id in list(c.connection_tasks):
         c.stop_connection_task(connection_id)
+    if c._migration_retry is not None and not c._migration_retry.done():
+        c._migration_retry.cancel()
+        tasks.append(c._migration_retry)
     for task in list(c._discovery_tasks.values()):
         task.cancel()
         tasks.append(task)

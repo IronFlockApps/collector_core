@@ -4,6 +4,8 @@ Covers the `ports` -> `getRemoteAccessUrlForPort` -> `url` JSON pipeline the
 core runs at gateway registration so boards can embed a gateway's web UIs.
 """
 
+from importlib import metadata
+
 import pytest
 
 from collector_core.adapter import ProtocolAdapter
@@ -176,7 +178,9 @@ async def test_the_registration_row_is_keyed_by_the_device_key():
     assert payload["gateway_id"] == 42
     assert payload["gateway_name"] == "dev"
     assert payload["deleted"] is False
-    assert set(payload["info"]) == {"app_started", "python"}
+    assert set(payload["info"]) == {"app_started", "python", "collector_core"}
+    # Gateways on v3 write no version; the board reads its absence as "not updated".
+    assert payload["info"]["collector_core"] == metadata.version("ironflock-collector-core")
 
 
 async def test_the_registration_row_echoes_nothing_and_carries_no_settings():

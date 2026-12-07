@@ -13,9 +13,12 @@
 # 1. collector_core v3: the seven tables gateway_registry, gateway_settings,
 #    assets, datapoints, datapoint_settings, measurements and assetstatus.
 #    gateway_registry, gateway_settings and measurements stay in use. The code
-#    of this version neither reads nor writes assets, datapoints,
-#    datapoint_settings and assetstatus; the migration of a gateway's old rows
-#    at its first start on 4.0 will read them.
+#    of this version never writes assets, datapoints, datapoint_settings and
+#    assetstatus. It reads a gateway's rows of assets and of the old switches
+#    (datapoint_settings, or datapoints for an app on v2's layout) only to
+#    carry them over to the asset model at the gateway's start
+#    (ARCHITECTURE.md, "Migration from the tables of v3"), and never reads
+#    assetstatus.
 # 2. The asset model, the contract of collector_core 4.0 (ASSET_MODEL_PLAN.md),
 #    which this version of the code implements: asset_types,
 #    asset_type_datapoints, connections, asset_instances, asset_datapoints,
@@ -117,9 +120,10 @@ data:
     # v3: the connected protocol endpoints (machines, controllers, servers,
     # masters) reachable from a gateway. One row per asset; identity is
     # (gateway_id, asset_name) — a rename creates a new asset. No dropAfter:
-    # nothing rewrites an unchanged asset, so its row must not age out. Not
-    # read or written by collector_core 4.0; successor: connections and
-    # asset_instances.
+    # nothing rewrites an unchanged asset, so its row must not age out. Never
+    # written by collector_core 4.0, and read only by the migration, which
+    # makes a connection and an asset of each live row; successor: connections
+    # and asset_instances.
     - tablename: assets
       description: >-
         The assets (machines, controllers, servers) each gateway collects from. Written by the board's forms and
@@ -167,8 +171,9 @@ data:
 
     # v3: the catalog of single value streams per asset, discovered by the
     # protocol or derived from the datapoint_spec; maintained by the gateway
-    # (upsert + soft-delete). Not read or written by collector_core 4.0;
-    # successor: resolved_datapoints.
+    # (upsert + soft-delete). Never written by collector_core 4.0, and read
+    # only by the migration of an app that kept its per-datapoint switches
+    # here (v2's layout); successor: resolved_datapoints.
     - tablename: datapoints
       description: >-
         The catalog of value streams per asset, written only by the gateway (discovery, the datapoint spec,
@@ -223,8 +228,10 @@ data:
           dataType: boolean
 
     # v3: the user's per-datapoint switches. No dropAfter: nothing rewrites
-    # these rows, so they must not age out. Not read or written by
-    # collector_core 4.0; successor: asset_datapoints (enabled has none).
+    # these rows, so they must not age out. Never written by collector_core
+    # 4.0, and read only by the migration, which merges change_detection and
+    # the demo columns onto the asset's rows; successor: asset_datapoints
+    # (enabled has none).
     - tablename: datapoint_settings
       description: >-
         Users' per-datapoint switches, written by the board and the AI assistant (configured_by says which).

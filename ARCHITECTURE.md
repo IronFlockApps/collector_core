@@ -21,6 +21,7 @@ list, the adapter owns the wire.
 │                      measurements and asset_status, store_data gating,   │
 │                      transform refreshes                                  │
 │ resolver           — an asset's datapoint list, pure functions over rows │
+│ migration          — a gateway's v3 rows carried over to the asset model │
 │ DemoSignal         — per-datapoint synthetic values for demo mode         │
 │ ProtocolAdapter/ProtocolSession/DatapointsChanged — the protocol seam     │
 └───────────────────────────────────────────────────────────────────────────┘
@@ -38,8 +39,9 @@ the core columns and may extend them with protocol-specific columns. The
 Industrial Collector (plc_collector) owns the model: its `design/entities.md`
 defines it, and the second block of the core template is its contract for
 every collector app (`ASSET_MODEL_PLAN.md`). The file also holds the tables of
-v3, which this version neither reads nor writes (see
-[The tables of v3](#the-tables-of-v3)).
+v3. This version never writes them, and reads them only to carry a gateway's
+old rows over (see [The tables of v3](#the-tables-of-v3) and
+[Migration from the tables of v3](#migration-from-the-tables-of-v3)).
 
 Every table has exactly one writer. The gateway writes what it is and what it
 measures; the board (and the AI assistant, through config_core) writes what
@@ -70,7 +72,9 @@ nothing to the datapoint tables: what a protocol needs per datapoint beyond
 `address` goes into `protocol`.
 
 - **Ids.** Asset types, connections and assets have generated ids (UUIDs); a
-  name is a label that can change. A `datapoint_id` is a short readable id
+  name is a label that can change. The connections and assets the migration
+  makes have ids derived from their old key (see
+  [Migrated ids](#migrated-ids)). A `datapoint_id` is a short readable id
   that never changes, and readings are stored under it.
 - **Three levels.** `asset_type_datapoints` is the class, `asset_datapoints`
   the instance as configured, `resolved_datapoints` the instance resolved. An
@@ -87,8 +91,9 @@ nothing to the datapoint tables: what a protocol needs per datapoint beyond
   connection, an asset or a migrated asset's datapoint rows: from the old
   tables at its first start on 4.0 (`configured_by: migration`) or for a
   device it found (`configured_by: discovery`). It never changes such a row
-  afterwards. This version writes no such rows yet; the migration comes with
-  the next work packages.
+  afterwards. The core writes the rows of the migration (see
+  [Migration from the tables of v3](#migration-from-the-tables-of-v3)); the
+  rows for a device an adapter found are the adapter's to write.
 - **Retention.** The tables users write have no `dropAfter`.
   `resolved_datapoints` and `asset_status` drop rows after 3 months, and the
   gateway rewrites the latest rows it owns before they age out.
@@ -100,7 +105,10 @@ are configured, with one row:
 `{tsp, gateway_id, gateway_name, info, url, deleted: false}` plus the app's
 `gateway_extra` columns (the core-owned columns win). `gateway_id` is the
 identity; `gateway_name` is the device's `DEVICE_NAME` as a plain value, so a
-renamed device stays the same gateway. `url` holds the URLs of the app's
+renamed device stays the same gateway. `info` holds the start time, the
+Python version and `collector_core`, the version of this package; a gateway
+that still runs v3 writes no such key, which is how a board tells a gateway
+that was not updated yet from one on the asset model. `url` holds the URLs of the app's
 remote-access ports (see [below](#remote-access-urls-gateway_registryurl)), and is
 written as null when the app declares none, so the URLs of an earlier start
 do not carry over. Nothing of an earlier row is echoed.
@@ -333,7 +341,10 @@ and the gateway at the time of the reading.
   value changed). Well-known optional extras: `status`, `status_flags`,
   `source_tsp`, `description`. Soft limit ~500 datapoints per asset.
 - Rows written before the asset model have no `asset_id`; they are found by
-  `gateway_id` and `asset_name`, which every row keeps.
+  `gateway_id` and `asset_name`, which every row keeps. A migrated asset
+  keeps its name, so that filter returns its readings from before and after
+  the migration, and its `asset_id` can be computed from the old key
+  (`collector_core.migrated_asset_id`).
 
 ### Following the board-written tables
 
@@ -419,17 +430,217 @@ requests a refresh of the transforms mapped to that table (see
 model of v3, keyed by `gateway_id` and `asset_name`. IronFlock fixes a table's
 entity key with the first release that contains the table, so the asset model
 has tables of its own, and these four stay in every app's template
-unchanged; no table is removed. Nothing in this version reads or writes them.
-The first start on 4.0 will migrate a gateway's rows of `assets` and
-`datapoint_settings` into connections, assets and their datapoint rows (with
-`configured_by: migration`); that migration is a later work package.
+unchanged; no table is removed. This version never writes them. It reads them
+only in the migration, and only for an app whose adapter implements
+`migrate_asset`.
 
-| v3 table | Identity | Successor in 4.0 |
-|---|---|---|
-| `assets` | gateway_id, asset_name | `connections` and `asset_instances`; `datapoint_spec` has no successor |
-| `datapoints` | gateway_id, asset_name, datapoint_id | `resolved_datapoints` |
-| `datapoint_settings` | gateway_id, asset_name, datapoint_id | `asset_datapoints` (`enabled` has no successor) |
-| `assetstatus` | gateway_id, asset_name | `asset_status` |
+| v3 table | Identity | Successor in 4.0 | Read by 4.0 |
+|---|---|---|---|
+| `assets` | gateway_id, asset_name | `connections` and `asset_instances`; `datapoint_spec` becomes the asset's rows in `asset_datapoints` | in the migration |
+| `datapoint_settings` | gateway_id, asset_name, datapoint_id | `asset_datapoints` (`enabled` has no successor) | in the migration |
+| `datapoints` | gateway_id, asset_name, datapoint_id | `resolved_datapoints` | in the migration, and only by an app that kept its switches there (v2's layout) |
+| `assetstatus` | gateway_id, asset_name | `asset_status` | never |
+
+## Migration from the tables of v3
+
+Installs in production run v3: one row of `assets` is one connection with its
+datapoint spec, and the users' switches per datapoint are in
+`datapoint_settings`. An update replaces tables and board for the whole
+project at once, but each gateway gets the new code only when it is online.
+So each gateway carries over its own old rows when it starts on 4.0
+(`Collector.migrate_old_assets`; the rows are built by pure functions in
+`collector_core/migration.py`). Nobody else does it. A gateway still on v3
+keeps following the old tables and keeps collecting; its readings carry no
+`asset_id`.
+
+### What is read
+
+- This gateway's latest rows of `assets` (`gateway_id` is its device key). An
+  old asset is live when its latest row is not deleted; only live ones are
+  carried over. Rows without a `gateway_id` or without an `asset_name` are
+  skipped.
+- This gateway's latest rows of the old switch table, which the adapter names
+  in `migration_switch_table`: `datapoint_settings` (the default), or
+  `datapoints` for an app on v2's layout, where a deleted row is a datapoint
+  that is gone. With `None` no switch table is read.
+- The rows the new tables already hold under the derived ids, deleted ones
+  included (see [Written once, by row](#written-once-by-row)).
+
+Nothing is read when the adapter does not override `migrate_asset`.
+`datapoints` (as the catalog) and `assetstatus` are not migrated: the
+resolver writes `resolved_datapoints` and the collector `asset_status`.
+
+### What is written
+
+Per live old asset, into the new tables. The old tables are never written.
+Every row carries `configured_by: "migration"` and `deleted: false`.
+
+| Row | Columns |
+|---|---|
+| one `connections` row | `connection_id` (derived), `name` = the old `asset_name`, `gateway_id`, `collect_interval` and `demo_mode` from the old row, and the app's connection columns. `enabled` is not set, so the connection runs |
+| one `asset_instances` row | `asset_id` (derived), `name` = the old `asset_name`, `connection_id`, `enabled` = the old asset's `enabled`. No `asset_type_id` |
+| the asset's rows in `asset_datapoints` | one per datapoint the app derives from the old row, under its old `datapoint_id`, with the datapoint columns the app gives. Every row has all datapoint columns, null where nothing is set |
+
+- **Core columns win.** The core fills the ids, `name`, `gateway_id`,
+  `collect_interval`, `enabled`, `demo_mode`, `configured_by`, `deleted` and
+  `tsp`. A value the app's hook returns for one of them is dropped.
+- **Switches.** The old switch row of a datapoint is merged onto its row:
+  `change_detection`, and `demo_value` and `demo_variance` where the switch
+  row sets them (they override the spec's).
+- **No switch per datapoint.** The old `enabled` of a datapoint is not
+  carried over. A datapoint that was switched off is migrated like any other
+  and is collected from then on (decision C3). A user who does not want it
+  deletes it from the asset.
+- **Switches of discovered datapoints.** A switch row of a datapoint the hook
+  did not return becomes a row with the switch columns alone, when it sets
+  one (`change_detection` true, a demo column). Only for an adapter that
+  overrides `discover_datapoints`: without discovery no other source has the
+  datapoint, and the row would add a datapoint without an address to the
+  asset. For the same reason a datapoint that discovery no longer finds
+  shows up as a datapoint of the asset alone, without an address; the user
+  deletes the row.
+- **No spec.** An old asset with an empty `datapoint_spec` becomes a
+  connection and an asset without datapoint rows.
+- **Braces.** The resolver takes `{name}` for an address parameter. So the
+  core doubles the braces in `address` and in the text values of `protocol`
+  after the hook (`resolver.escape_braces`), and an old address resolves to
+  the text it was. A migrated asset has no `address_params`.
+- **Datapoints the hook gets wrong.** A datapoint without a `datapoint_id` is
+  left out. An id given twice is one datapoint, the later entry applied over
+  the earlier one, column by column. Both are reported once, when the rows
+  are written. Keys that are no datapoint columns are ignored.
+- **Readings.** After the migration a reading carries the derived `asset_id`,
+  the same `asset_name` as before (the asset keeps its name) and the same
+  `gateway_id`. A filter on `gateway_id` and `asset_name` finds the readings
+  from before and after. Renaming a migrated asset splits that history.
+- **Names.** v3 keyed an asset by gateway and name, so two gateways may each
+  bring an asset of the same name. The migration keeps both names.
+
+### Migrated ids
+
+The ids are name-based UUIDs of the app, the old `gateway_id` and the old
+`asset_name`. A second run therefore writes the same ids, two gateways never
+make the same id, and another app can compute the id of a migrated asset
+from the keys of an old reading:
+
+```python
+from collector_core import migrated_asset_id, migrated_connection_id
+
+migrated_asset_id("PLCCollector", 4711, "Press 1")       # 60deab48-3ca1-53f4-b0f6-47360b355ba0
+migrated_connection_id("PLCCollector", 4711, "Press 1")  # 9d64998b-f13c-55ce-8f8c-25d640b80d50
+```
+
+The recipe is part of the contract and never changes:
+
+```
+namespace = 35a006a9-caee-42b2-ba2f-8282d6f4e6cb    (collector_core.MIGRATION_NAMESPACE)
+id        = uuid5(uuid5(uuid5(uuid5(namespace, kind), app), gateway), asset_name)
+```
+
+- `uuid5(namespace, name)` is the name-based UUID of RFC 4122 (version 5,
+  SHA-1) with `name` as UTF-8 text. Each result is the namespace of the next
+  step, so the fields cannot run into each other.
+- `kind` is `connection` for the `connection_id` and `asset` for the
+  `asset_id`: the two ids of one old row differ.
+- `app` is the app's technical name, exactly as the app passes it to
+  `Collector(app_name=...)` (`PLCCollector` for the Industrial Collector).
+  Upper and lower case matter.
+- `gateway` is the old `gateway_id` as a whole number in decimal digits:
+  `4711` for 4711, 4711.0 and "4711". No decimal point, no leading zeros.
+- `asset_name` is the old name exactly as stored: not trimmed, case kept.
+- The id is the UUID in its usual text form, lower case with hyphens.
+
+### Written once, by row
+
+Before a row is written, the core looks whether its table already has a row
+with that key, deleted ones included, and skips it if so. There is no
+"migration done" marker. This one rule gives:
+
+- A second run writes nothing.
+- An interrupted run is completed at the next start: only the missing rows
+  are written.
+- A row a user edited on the board after the migration is never written
+  over.
+- A migrated connection, asset or datapoint a user deleted does not come
+  back. Nothing more is written for an old asset whose migrated asset is
+  deleted.
+- A datapoint a later release of the app derives from the old row, and an
+  earlier one did not, is added at the next start.
+
+A read that returns `READ_LIMIT` rows may have left rows out, and a row the
+core does not see would be written over or carried over without its switch.
+So the reads of the old switches and of the datapoint rows in place are done
+again in parts (by asset) when they come back full, until every part is
+complete.
+
+### When it runs
+
+- **At every start**, in `run`, after the subscriptions are active and
+  before the first reconcile pass. So the first pass serves the migrated
+  rows, and collection starts in the same run. A gateway whose rows are all
+  in place does the reads, calls the hook and writes nothing.
+- **Reads first.** Every read is done before the first write. A read that
+  fails ends the pass with nothing written. The core never goes on without
+  the switches: rows written without them would be skipped for good later.
+- **Order of the writes.** Per old asset: its datapoint rows, then the asset,
+  then the connection. A gateway serves an asset through its connection, so
+  it never collects a half-written one.
+- **Not through the outbound buffer.** The rows are configuration, not
+  collected data. They are written directly, also with `store_data` false,
+  and a failed write ends the pass. They are made storable first.
+- **In force at once.** The rows are applied to the rows the core follows
+  and a reconcile pass is requested, without waiting for the subscriptions.
+  The subscriptions deliver them again; the same row is applied once.
+- **A pass that fails** (the old rows cannot be read, the new rows cannot be
+  written) does not stop the start. The gateway collects what the new tables
+  hold and tries again after `MIGRATION_RETRY` (15 s); the wait doubles with
+  every failed pass up to `MIGRATION_RETRY_MAX` (5 min). The failure is
+  reported once. An old asset whose rows could not be written is taken last
+  by the next pass, so a row the platform refuses holds up no other asset.
+- **A hook that raises** for one old asset, or returns something that is not
+  the expected shape, skips that asset. It is reported once per start with
+  the asset's name and tried again at the next start. The other assets go
+  on. For an asset that was carried over before, the error is only printed.
+- **Reporting.** One info message per pass that wrote rows ("2 connections
+  were carried over to the asset model."), and nothing when there was
+  nothing to do.
+
+### What an app supplies
+
+```python
+class MyAdapter(ProtocolAdapter):
+    migration_switch_table = "datapoint_settings"   # the default
+
+    def migrate_asset(self, old_asset):
+        return {
+            "connection": {"driver": old_asset.get("driver"), "host": old_asset.get("host")},
+            "datapoints": [
+                {"datapoint_id": tag["id"], "name": tag["name"], "unit": tag["units"],
+                 "data_type": tag["data_type"], "address": tag["address"]}
+                for tag in parse_spec(old_asset.get("datapoint_spec"))
+            ],
+        }
+
+collector = Collector(device_name=DEVICE_NAME, device_key=DEVICE_KEY,
+                      adapter=MyAdapter(), app_name="MyCollector")
+```
+
+- **`app_name`**, the app's technical name. It goes into the ids, so it is
+  required when the adapter implements `migrate_asset` (the constructor
+  raises `ValueError` without it) and must never change afterwards.
+- **`migrate_asset(old_asset)`**, the mapping of one old `assets` row (with
+  the app's columns) to the app's connection columns and the datapoints the
+  row defines, with the contract's column names. `change_detection` may be
+  given per datapoint; the switch row overrides it. Return None for an asset
+  that is not carried over. The hook is called at every start for every live
+  old asset, so it must be cheap and give the same result for the same row.
+  It may be a coroutine function.
+- **`migration_switch_table`**, where the old switches are (see
+  [What is read](#what-is-read)). Another value is refused by the
+  constructor.
+- **The tables.** The app's template keeps the four v3 tables unchanged and
+  has the tables of the asset model, with its connection columns on
+  `connections`.
 
 ## The protocol seam
 
@@ -450,6 +661,8 @@ The first start on 4.0 will migrate a gateway's rows of `assets` and
 | `format_value(asset, datapoint, raw)` | abstract | Raw protocol value → scalar for `value`. `asset` is the `asset_instances` row, `datapoint` the resolved row |
 | `make_entry(asset, datapoint, raw)` | overridable | Build the full measurements entry, `{name, units, value}` by default (`units` from the row's `unit`, `name` falls back to the `datapoint_id`); the hook for per-reading quality/timestamps and live metadata |
 | `discover_datapoints(connection, asset)` | overridable, async | Return the datapoints a device describes (an MTConnect probe, a BACnet object list, an IODD) as dicts with the contract's column names (`datapoint_id`, `name`, `unit`, `address`, `protocol`, ...); a literal brace in a text the core fills is written `{{` or `}}`. Default: `[]`, and the core never calls an adapter that does not override it. See [Discovery](#discovery) |
+| `migrate_asset(old_asset)` | overridable | Say what one row of v3's `assets` becomes: `{"connection": {the app's connection columns}, "datapoints": [...]}`, or None for "not this one". Default: None for every asset, and the core never reads the old tables of an adapter that does not override it. See [Migration from the tables of v3](#migration-from-the-tables-of-v3) |
+| `migration_switch_table` | class attribute | The old table with the users' switches per datapoint: `"datapoint_settings"` (default), `"datapoints"` for an app on v2's layout, `None` for an app without them |
 | `apply_settings(settings_row)` | overridable | Consume this gateway's `gateway_settings` row (`{}` without one); called before the connections start and on every newer row |
 | `start_background(collector)` | overridable | Spawn protocol background work (network discovery that writes a connection and an asset for a device it found) |
 
@@ -658,7 +871,7 @@ The core requests a refresh of a table's transforms:
 
 - after it writes the table: each chunk a drain of the outbound buffer wrote
   (measurements, resolved_datapoints, asset_status, the keep-alive's
-  rewrites included), the registration row;
+  rewrites included), the registration row, the rows of the migration;
 - after it applies a row that concerns this gateway from a followed table
   (`gateway_settings`; `connections` and `asset_instances` when the row or
   the row it replaces is on this gateway; `asset_datapoints` of an asset it

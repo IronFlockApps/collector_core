@@ -387,6 +387,20 @@ the address parameters are filled in after the asset's own rows are applied,
 not before, because the contract lets an `asset_datapoints` address use them
 too.
 
+Built on 2026-12-07 (WP-1.3), with three differences from "Migration
+framework" above. The id recipe and the app's hook are in `ARCHITECTURE.md`,
+"Migration from the tables of v3".
+
+- The migration runs at every start, not only at the first, and keeps no
+  marker. A row is written only when its table has no row with that key yet,
+  so a later start writes nothing.
+- The old switches are read from the table the adapter names:
+  `datapoint_settings`, or `datapoints` for an app still on v2's layout
+  (TRUMPF QDS).
+- A switch row of a datapoint the app's mapping does not return is carried
+  over only when the adapter discovers datapoints. Without discovery it
+  would add a datapoint without an address to the asset.
+
 ## Affected apps
 
 Checked on 2026-12-07 in the ironflock-apps workspace. The milestones in

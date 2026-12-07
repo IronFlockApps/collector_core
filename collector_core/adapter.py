@@ -8,8 +8,9 @@ every asset and writes ``resolved_datapoints``, ``asset_status`` and
 
   - a ``ProtocolAdapter`` that creates one session per connection, turns raw
     values into measurement entries, and optionally consumes per-gateway
-    settings (the ``gateway_settings`` row), runs background work and finds
-    datapoints on a device (``discover_datapoints``), and
+    settings (the ``gateway_settings`` row), runs background work, finds
+    datapoints on a device (``discover_datapoints``) and says what an asset
+    of the v3 tables becomes in the asset model (``migrate_asset``), and
   - a ``ProtocolSession`` (one per connection task) that owns the connection
     and reads the datapoints of all running assets on it, either by being
     polled (``read_values``) or by pushing at its own cadence (a ``stream``
@@ -218,6 +219,14 @@ class ProtocolSession(ABC):
 class ProtocolAdapter(ABC):
     """Protocol behaviour the core composes with. One instance per collector."""
 
+    # The migration from the v3 tables (see ``migrate_asset``): the old table
+    # that holds the users' per-datapoint switches of this app, keyed by
+    # gateway_id, asset_name and datapoint_id. ``"datapoint_settings"`` for
+    # an app on v3's layout, ``"datapoints"`` for an app still on v2's layout
+    # (the switches sit on the catalog rows), ``None`` for an app without
+    # such switches: then no switch table is read.
+    migration_switch_table = "datapoint_settings"
+
     @abstractmethod
     def create_session(self, connection) -> ProtocolSession:
         """Create the session of one connection for its collection task (no
@@ -274,6 +283,57 @@ class ProtocolAdapter(ABC):
         a literal brace in a discovered address as ``{{`` or ``}}``.
         """
         return []
+
+    def migrate_asset(self, old_asset) -> dict | None:
+        """Say what one old asset becomes in the asset model. ``old_asset``
+        is a live row of v3's ``assets`` table of this gateway, with the
+        app's own columns. An app with installs on v3 overrides this; the
+        ``Collector`` then also needs the app's technical name
+        (``app_name``).
+
+        The default returns None for every asset and means "this app has
+        nothing to migrate": the core then never reads the old tables. An
+        override returns None for an asset it does not carry over, or::
+
+            {"connection": {"driver": "s7", "host": "10.0.0.5", ...},
+             "datapoints": [{"datapoint_id": "temp", "name": "Temperature",
+                             "unit": "degC", "data_type": "REAL",
+                             "address": "DB1.DBD0", "protocol": {...}}, ...]}
+
+        - ``connection``: the app's own columns of the ``connections`` row
+          (driver, endpoint, security). The core fills the core columns and
+          they win: the ids, ``name`` (the old ``asset_name``),
+          ``gateway_id``, ``collect_interval`` and ``demo_mode`` (from the
+          old row), ``enabled`` (not set), ``configured_by``, ``deleted``
+          and ``tsp``.
+        - ``datapoints``: the datapoints the old row defines, normally parsed
+          from its ``datapoint_spec``, each with its old ``datapoint_id`` and
+          the contract's datapoint columns (``name``, ``unit``,
+          ``data_type``, ``scale``, ``semantic``, ``values``,
+          ``description``, ``demo_value``, ``demo_variance``, ``address``,
+          ``protocol``), and ``change_detection`` when the spec says so.
+          Other keys are ignored. Empty or missing for an asset whose
+          datapoints the device describes.
+
+        Write addresses as they are: the core doubles the braces in
+        ``address`` and in the text values of ``protocol``, so nothing in an
+        old address is taken for an address parameter. A datapoint without a
+        ``datapoint_id`` is left out; an id given twice is one datapoint,
+        the later entry applied over the earlier one.
+
+        The core merges the old switch rows on by ``datapoint_id``
+        (``migration_switch_table``): ``change_detection``, and
+        ``demo_value``/``demo_variance`` where the row sets them. The old
+        ``enabled`` per datapoint is not carried over.
+
+        Called at every start for every live old asset, also for one that
+        was carried over long ago (the core then finds every row in place
+        and writes nothing). So it must be cheap and must give the same
+        result for the same row. May be a coroutine function. An exception
+        skips this asset only: it is reported with the asset's name and
+        tried again at the next start.
+        """
+        return None
 
     async def apply_settings(self, settings_row: dict) -> None:
         """Consume per-gateway settings: this gateway's row of the

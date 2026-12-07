@@ -17,9 +17,14 @@ the assets on those connections. Data writes (measurements, resolved
 datapoints, asset status) can be disabled per gateway via the ``store_data``
 setting for forward-only deployments; configuration is still read live from
 the platform.
+
+At every start, before it applies the configuration, the core carries this
+gateway's rows of the v3 tables over to the asset model, for an app whose
+adapter says how (``migrate_old_assets``, ``collector_core.migration``).
 """
 
 import asyncio
+import inspect
 import json
 import os
 import sys
@@ -28,8 +33,9 @@ import traceback
 from collections import deque
 from contextlib import aclosing
 from datetime import datetime, timezone
+from importlib import metadata
 
-from collector_core import resolver
+from collector_core import migration, resolver
 from collector_core.adapter import (
     PLATFORM_COLUMNS,
     DatapointsChanged,
@@ -109,6 +115,13 @@ TASK_STOP_TIMEOUT = 10
 # How long the core waits before it applies the configuration again after a
 # pass failed (a read refused while the link is down), in seconds.
 RECONCILE_RETRY = 15
+
+# How long the core waits before it tries the migration from the v3 tables
+# again after a pass failed (the old rows could not be read, the new rows
+# could not be written), in seconds. The wait doubles with every failed pass,
+# up to MIGRATION_RETRY_MAX: a pass reads the gateway's old rows again.
+MIGRATION_RETRY = 15
+MIGRATION_RETRY_MAX = 300
 
 # How long a session that raised DatapointsChanged waits for the discovery
 # of its assets before it opens again (seconds). A discovery that takes longer
@@ -281,6 +294,15 @@ def _same_row(a, b):
     return all(_norm(a.get(key)) == _norm(b.get(key)) for key in keys)
 
 
+def _core_version():
+    """The installed version of this package, or None when it runs from a
+    source tree that was never installed."""
+    try:
+        return metadata.version("ironflock-collector-core")
+    except metadata.PackageNotFoundError:
+        return None
+
+
 class Collector:
     def __init__(
         self,
@@ -291,10 +313,29 @@ class Collector:
         on_error=None,
         ports=None,
         refresh_transforms=None,
+        app_name=None,
     ):
         self.device_name = device_name
         self.device_key = device_key
         self.adapter = adapter
+        # The app's technical name (for the Industrial Collector
+        # "PLCCollector"). The ids of the connections and assets the
+        # migration makes from the v3 tables are derived from it, so it is
+        # needed when the adapter implements migrate_asset and must never
+        # change afterwards (collector_core.migration).
+        self.app_name = app_name
+        if self._adapter_migrates():
+            if not isinstance(app_name, str) or not app_name.strip():
+                raise ValueError(
+                    "Collector needs app_name (the app's technical name) when the adapter "
+                    "implements migrate_asset: the migrated ids are derived from it"
+                )
+            table = getattr(adapter, "migration_switch_table", None)
+            if table is not None and table not in migration.SWITCH_TABLES:
+                raise ValueError(
+                    f"migration_switch_table is {table!r}; it is one of "
+                    f"{', '.join(map(repr, migration.SWITCH_TABLES))} or None"
+                )
         # Optional reporting hook so an implementation can own the report_error
         # call. Signature: on_error(message, *, level, user_message, asset_name);
         # may be sync or async. When None (default) the core reports directly to
@@ -392,6 +433,16 @@ class Collector:
         self._ready = False
         self._reconciler = None
         self._reconcile_failed = False
+        # The migration from the v3 tables (see migrate_old_assets): one pass
+        # at a time; the task that tries again after a failed pass; whether
+        # the failure was reported; the old assets whose skipping was
+        # reported; and the old assets whose rows could not be written, which
+        # the next pass takes last.
+        self._migration_lock = asyncio.Lock()
+        self._migration_retry = None
+        self._migration_failure_reported = False
+        self._migration_reported: set = set()
+        self._migration_stuck: set = set()
 
         # Bounded FIFO of (table, payload) writes that could not be sent while
         # the cloud link was down; drained in order on reconnect.
@@ -732,6 +783,9 @@ class Collector:
         payload["info"] = {
             "app_started": _now(),
             "python": sys.version.split()[0],
+            # The board tells a gateway that still runs v3 (no such key)
+            # from one on the asset model by this version.
+            "collector_core": _core_version(),
         }
         # A column the row leaves out keeps its value, so an app that no longer
         # declares ports clears the URLs of an earlier start.
@@ -873,6 +927,314 @@ class Collector:
         if concerns:
             self.request_refresh(table)
         return concerns
+
+    # ------------------------------------------------- migration from v3
+
+    def _adapter_migrates(self):
+        """Whether the adapter overrides ``migrate_asset``. An app whose
+        adapter does not has nothing to migrate, and the old tables are
+        never read."""
+        method = getattr(self.adapter, "migrate_asset", None)
+        return (
+            method is not None
+            and getattr(method, "__func__", method) is not ProtocolAdapter.migrate_asset
+        )
+
+    async def _read_complete(self, table, column, values, filters=()):
+        """Like :meth:`_read_in`, but never short: a read that returns
+        READ_LIMIT rows may have left rows out, so its values are read again
+        in two halves. The migration decides by these reads what it writes,
+        and a row it does not see would be written over. Raises when the
+        rows of a single value do not fit into one read."""
+        values = sorted(values, key=str)
+        chunks = [values[i : i + IN_CHUNK] for i in range(0, len(values), IN_CHUNK)]
+        rows = []
+        while chunks:
+            chunk = chunks.pop()
+            found = await self._read(
+                table, [*filters, {"column": column, "operator": "IN", "value": chunk}]
+            )
+            if len(found) < READ_LIMIT:
+                rows += found
+            elif len(chunk) > 1:
+                half = len(chunk) // 2
+                chunks += [chunk[:half], chunk[half:]]
+            else:
+                raise RuntimeError(
+                    f"{table} holds more rows of {chunk[0]!r} than one read returns ({READ_LIMIT})"
+                )
+        return rows
+
+    async def _read_old_switches(self, table, names):
+        """This gateway's latest rows of the old switch table. One read by
+        ``gateway_id``, as v3 read them; when that read is full, the rows are
+        read again by asset name, so no switch is left out."""
+        rows = await self._read_own(table)
+        if len(rows) < READ_LIMIT:
+            return rows
+        own = {"column": "gateway_id", "operator": "=", "value": self.device_key}
+        return await self._read_complete(table, "asset_name", names, [own])
+
+    async def migrate_old_assets(self):
+        """Carry this gateway's rows of the v3 tables over to the asset
+        model: one pass, which writes only the rows that are missing.
+
+        For every live old asset of this gateway (the latest rows of
+        ``assets`` with its ``gateway_id``, not deleted) the adapter's
+        ``migrate_asset`` says what the app's connection columns and the
+        datapoints are, and the core writes a ``connections`` row, an
+        ``asset_instances`` row and the asset's rows in ``asset_datapoints``
+        with ids derived from the old key (``collector_core.migration``),
+        the old switch rows merged on, ``configured_by: "migration"``. The
+        old tables are never written.
+
+        A row is written only when its table has no row with that key yet,
+        deleted ones included. So a second pass writes nothing, an
+        interrupted pass is completed by the next one, a row a user edited
+        afterwards is never written over, and what a user deleted does not
+        come back; nothing is written for an asset whose migrated row is
+        deleted. There is no "migration done" marker.
+
+        Per old asset the datapoint rows are written first, then the asset,
+        then the connection: this gateway serves an asset through its
+        connection, so it never collects a half-written one. The rows are
+        configuration, not collected data: they are written directly, also
+        with ``store_data`` false, and applied to the rows in force at once,
+        so the next reconcile pass serves them without waiting for the
+        subscription.
+
+        ``run`` calls it at every start before the first reconcile pass. It
+        does nothing, and reads nothing, when the adapter does not override
+        ``migrate_asset``. Returns the names of the old assets it wrote rows
+        for. Raises when a read or a write fails; every read is done before
+        the first write. An asset whose ``migrate_asset`` raises is skipped
+        and reported, and the others go on.
+        """
+        if not self._adapter_migrates():
+            return []
+        async with self._migration_lock:
+            return await self._migrate_pass()
+
+    async def _migrate_pass(self):
+        app, key = self.app_name, self.device_key
+        old = migration.live_old_assets(await self._read_own(migration.OLD_ASSETS), key)
+        ids = {}
+        for name in old:
+            try:
+                ids[name] = (
+                    migration.migrated_connection_id(app, key, name),
+                    migration.migrated_asset_id(app, key, name),
+                )
+            except Exception as e:
+                await self._migration_skipped(name, e)
+        if not ids:
+            return []
+        table = self.adapter.migration_switch_table
+        switches = {}
+        if table:
+            switches = migration.old_switches(await self._read_old_switches(table, list(ids)), key)
+        connections = {
+            row.get("connection_id")
+            for row in await self._read_in(
+                "connections", "connection_id", [connection_id for connection_id, _ in ids.values()]
+            )
+        }
+        assets = {
+            row.get("asset_id"): row
+            for row in await self._read_in(
+                "asset_instances", "asset_id", [asset_id for _, asset_id in ids.values()]
+            )
+        }
+        open_ids = [
+            asset_id for _, asset_id in ids.values() if not is_deleted(assets.get(asset_id) or {})
+        ]
+        in_place = {
+            (row.get("asset_id"), str(row.get("datapoint_id")))
+            for row in await self._read_complete("asset_datapoints", "asset_id", open_ids)
+        }
+
+        discovers = self._adapter_discovers()
+        carried = []
+        try:
+            # An asset whose rows could not be written last time comes last,
+            # so a row the platform refuses holds up no other asset.
+            for name in sorted(ids, key=lambda n: (n in self._migration_stuck, n)):
+                connection_id, asset_id = ids[name]
+                existing = assets.get(asset_id)
+                if existing is not None and is_deleted(existing):
+                    continue  # deleted after the migration: it stays deleted
+                try:
+                    mapping = self.adapter.migrate_asset(dict(old[name]))
+                    if inspect.isawaitable(mapping):
+                        mapping = await mapping
+                    if mapping is None:
+                        continue
+                    plan = migration.migrated_rows(
+                        app, key, old[name], mapping, switches.get(name), discovers
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    await self._migration_skipped(name, e, done=connection_id in connections)
+                    continue
+                datapoints = [
+                    row for row in plan.datapoints if (asset_id, row["datapoint_id"]) not in in_place
+                ]
+                asset = plan.asset if existing is None else None
+                connection = plan.connection if connection_id not in connections else None
+                if not (datapoints or asset or connection):
+                    continue
+                self._migration_stuck.add(name)
+                stamp = _now()
+                datapoints = await self._write_config("asset_datapoints", datapoints, stamp)
+                assets_written = await self._write_config("asset_instances", [asset], stamp)
+                connections_written = await self._write_config("connections", [connection], stamp)
+                self._migration_stuck.discard(name)
+                self._apply_migrated(connections_written, assets_written, datapoints)
+                carried.append(name)
+                await self._migration_notes(name, plan)
+        finally:
+            if carried:
+                self._request_reconcile()
+                await self._report_carried_over(carried)
+        return carried
+
+    async def _write_config(self, table, rows, stamp):
+        """Write rows of a table users write (``None`` entries are left
+        out), stamped ``stamp``, and return them as written. Not through the
+        outbound buffer: these rows are configuration, written also with
+        ``store_data`` false, and a failed write raises."""
+        written = []
+        for row in rows:
+            if row is None:
+                continue
+            row, problems = storable({**row, "tsp": stamp})
+            if problems:
+                await self._report_repair(table, row, problems)
+            written.append(row)
+        for i in range(0, len(written), BULK_CHUNK_MAX):
+            await self.ironflock.append_rows_to_table(table, written[i : i + BULK_CHUNK_MAX])
+        if written:
+            self.request_refresh(table)
+        return written
+
+    def _apply_migrated(self, connections, assets, datapoints):
+        """Put the rows the migration wrote into the rows in force, like
+        rows the subscriptions deliver (which deliver them again; the same
+        row is applied once). The datapoint rows are kept when the asset is
+        on a connection of this gateway."""
+        for row in connections:
+            self._apply_row("connections", row)
+        for row in assets:
+            self._apply_row("asset_instances", row)
+        for row in datapoints:
+            asset = self.asset_instances.get(row["asset_id"])
+            if asset is not None and not is_deleted(asset) and self._on_own_connection(asset):
+                self._dp_followed.add(row["asset_id"])
+            self._apply_row("asset_datapoints", row)
+
+    async def _migration_skipped(self, name, exc, done=False):
+        """An old asset could not be carried over (its ``migrate_asset``
+        raised, what it returned has the wrong shape, no id can be made of
+        its name): printed, and reported once per start with the asset's
+        name. Not reported for an asset that was carried over before
+        (``done``: its connection row is in place)."""
+        error = str(exc) or type(exc).__name__
+        print(f"migration: '{name}' was not carried over: {error}")
+        if done or name in self._migration_reported:
+            return
+        self._migration_reported.add(name)
+        await self.report_error(
+            f"not carried over to the asset model: {error}",
+            level="warn",
+            asset_name=name,
+            user_message=(
+                f"'{name}' could not be carried over to the asset model. "
+                "The gateway tries again at its next start."
+            ),
+        )
+
+    async def _migration_notes(self, name, plan):
+        """What became of the datapoints ``migrate_asset`` returned for an
+        asset whose rows were just written: keys that are no datapoint
+        columns are printed, datapoints that were left out are reported."""
+        if plan.ignored:
+            print(f"migration: '{name}': ignored the datapoint keys {', '.join(plan.ignored)}")
+        if not plan.left_out:
+            return
+        text = "; ".join(plan.left_out)
+        print(f"migration: '{name}': {text}")
+        await self.report_error(
+            f"carried over to the asset model, but: {text}",
+            level="warn",
+            asset_name=name,
+            user_message=f"'{name}' was carried over to the asset model, but not all of its datapoints.",
+        )
+
+    async def _report_carried_over(self, names):
+        count = len(names)
+        print(f"migration: carried over {count} connection(s) to the asset model: {', '.join(names)}")
+        await self.report_error(
+            f"carried over {count} connection(s) from the old tables to the asset model: "
+            f"{', '.join(names)}",
+            level="info",
+            user_message=(
+                "1 connection was carried over to the asset model."
+                if count == 1
+                else f"{count} connections were carried over to the asset model."
+            ),
+        )
+
+    async def _migrate_at_start(self):
+        """Run the migration before the first reconcile pass. A pass that
+        fails (the old rows cannot be read, the new rows cannot be written)
+        does not stop the start: the gateway collects what the new tables
+        hold and tries the migration again in the background."""
+        if not self._adapter_migrates():
+            return
+        try:
+            await self.migrate_old_assets()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            await self._migration_failed(e, MIGRATION_RETRY)
+            self._migration_retry = asyncio.ensure_future(self._migration_retry_loop())
+            self._background.add(self._migration_retry)
+            self._migration_retry.add_done_callback(self._background.discard)
+
+    def _migration_pending(self):
+        """Whether a failed migration pass is waiting to be tried again."""
+        return self._migration_retry is not None and not self._migration_retry.done()
+
+    async def _migration_retry_loop(self):
+        delay = MIGRATION_RETRY
+        while True:
+            await asyncio.sleep(delay)
+            try:
+                await self.migrate_old_assets()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                delay = min(delay * 2, MIGRATION_RETRY_MAX)
+                await self._migration_failed(e, delay)
+            else:
+                print("migration from the old tables completed")
+                return
+
+    async def _migration_failed(self, exc, delay):
+        """A migration pass failed: printed every time, reported once."""
+        print(f"migration from the old tables failed, trying again in {delay}s: {exc}")
+        if self._migration_failure_reported:
+            return
+        self._migration_failure_reported = True
+        await self.report_exception(
+            exc,
+            level="warn",
+            fallback_user_message=(
+                "The gateway could not carry over its connections from the previous "
+                "version yet; it keeps trying."
+            ),
+        )
 
     # --------------------------------------------------- applying the model
 
@@ -1989,11 +2351,17 @@ class Collector:
 
             await self.load_own_rows()
             await self.follow_asset_model()
+            # The subscriptions are active: carry this gateway's rows of the
+            # v3 tables over, so the first pass already serves them. A pass
+            # that fails is tried again in the background.
+            await self._migrate_at_start()
             self._ready = True
             await self.reconcile()
             if self._dirty:
                 self._request_reconcile()
-            if not any(self._is_own(row) and not is_deleted(row) for row in self.connections.values()):
+            if not self._migration_pending() and not any(
+                self._is_own(row) and not is_deleted(row) for row in self.connections.values()
+            ):
                 print("No connections found for this gateway. Please add a connection and an asset first.")
                 await self.report_error(
                     "no connections found for this gateway",

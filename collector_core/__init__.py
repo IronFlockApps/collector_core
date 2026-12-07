@@ -19,6 +19,11 @@ from collector_core.errors import (
     DeviceReadError,
     SettingsError,
 )
+from collector_core.migration import (
+    MIGRATION_NAMESPACE,
+    migrated_asset_id,
+    migrated_connection_id,
+)
 from collector_core.resolver import DATAPOINT_COLUMNS
 
 __all__ = [
@@ -34,6 +39,12 @@ __all__ = [
     # The datapoint columns the core defines, the same on the type, the asset
     # and the resolved level.
     "DATAPOINT_COLUMNS",
+    # The ids of the connection and the asset the migration makes from an old
+    # asset (app, gateway_id, asset_name). Other apps compute them to join
+    # readings from before the migration to an asset.
+    "migrated_connection_id",
+    "migrated_asset_id",
+    "MIGRATION_NAMESPACE",
     # Error hierarchy — adapters raise these; the core reports them.
     "CollectorError",
     "ConfigurationError",
