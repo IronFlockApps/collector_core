@@ -7,8 +7,8 @@ the phases and work packages for all affected repositories are in
 `plc_collector/ASSET_MODEL_PLAN.md`. The Industrial Collector owns the data
 model; collector_core carries it as the contract for every collector.
 
-The plan gives every collected machine a type with inheritance and a plant
-location: in collector_core first, and in the Industrial Collector as the
+The plan gives every collected machine a type with inheritance: in
+collector_core first, and in the Industrial Collector as the
 first app to use it. It follows the
 [portfolio cornerstones](https://claude.ai/artifact/SB17oB7bJc863vaTb7Xsjg)
 ("Collector asset model and ISA-95 terms").
@@ -45,41 +45,61 @@ Industrial Collector, which pins v3.0.1.
 
 ## Data model
 
-Decided on 2026-12-04. It replaces the four-table proposal of 2026-12-03
-(with `type_signals` and `type_status_codes`). The tables need not stay
-compatible: existing Industrial Collector installs are migrated (decided
-2026-12-07; see "Migration of existing installs" in
-`plc_collector/ASSET_MODEL_PLAN.md`).
+Decided on 2026-12-04; the tables were named and the open points settled on
+2026-12-07 (D1 to D13 in `plc_collector/ASSET_MODEL_DECISIONS.md`, which has
+the facts and reasons). Existing installs are migrated; see "Migration of
+existing installs" in `plc_collector/ASSET_MODEL_PLAN.md`.
 
 An asset type is a class and an asset is an instance of it. The frontend owns
 the definition and the backend owns the resolved result: the two meet only
 through tables.
 
+**New tables next to the old ones (D1).** IronFlock refuses to change the
+entity key of a released table, and rows are never rewritten. So the tables
+that would change their key are new tables under new names, and today's
+`assets`, `datapoints`, `datapoint_settings` and `assetstatus` stay in every
+template unchanged, as `gateways` did in 3.0.1. After the migration nothing
+writes them. No table is removed.
+
 | Level | Tables | Owner | Says |
 | --- | --- | --- | --- |
 | Class | `asset_types`, `asset_type_datapoints` | Frontend | What a kind of machine has. A type holds only what it adds or changes against its parent. |
-| Instance, as configured | `connections`, `assets`, `datapoint_settings` | Frontend | This controller is reached here. This machine is of this type, sits on this connection, stands there and deviates in these points. |
-| Instance, resolved | `datapoints` | Backend | The complete, concrete datapoint list of this machine. |
+| Instance, as configured | `connections`, `asset_instances`, `asset_datapoints` | Frontend | This controller is reached here. This machine is of this type, sits on this connection and deviates in these points. |
+| Instance, resolved | `resolved_datapoints` | Backend | The complete, concrete datapoint list of this machine. |
+| Readings and state | `measurements`, `asset_status` | Backend | What the machine measures and whether it is reached. |
 
 | Table | Owner | Key | Holds |
 | --- | --- | --- | --- |
-| `asset_types` | Frontend | asset_type_id | name, parent_type_id, description |
-| `asset_type_datapoints` | Frontend | asset_type_id, datapoint_id | name, unit, data type, scale, semantic, values, address and the other protocol keys; an address may contain placeholders |
+| `asset_types` | Frontend | asset_type_id | name, parent_type_id, description, preset name and version |
+| `asset_type_datapoints` | Frontend | asset_type_id, datapoint_id | name, unit, data_type, scale, semantic, values, description, demo_value, demo_variance, address, protocol |
 | `connections` | Frontend | connection_id | name, gateway_id, protocol, endpoint, security, polling, configured_by |
-| `assets` | Frontend | asset_id | name, asset_type_id, parent_asset_id (optional), connection_id (optional), address_params, site, area, line, cell, description |
-| `datapoint_settings` | Frontend | asset_id, datapoint_id | this machine's deviations from its type, next to today's switches and demo values |
-| `datapoints` | Backend | asset_id, datapoint_id | the resolved list: every key of the type datapoint, after inheritance, address parameters and deviations |
+| `asset_instances` | Frontend | asset_id | name, asset_type_id, parent_asset_id (optional), connection_id (optional), address_params, description, configured_by |
+| `asset_datapoints` | Frontend | asset_id, datapoint_id | what this machine says about a datapoint: the columns of `asset_type_datapoints`, plus enabled, change_detection, configured_by |
+| `resolved_datapoints` | Backend | asset_id, datapoint_id | the resolved list: every column of the type datapoint after inheritance, address parameters and deviations, plus source |
+| `asset_status` | Backend | asset_id | status, detail |
+| `measurements` | Backend | append-only | as today, plus asset_id; gateway_id and asset_name stay |
 
-`measurements` and `assetstatus` name the asset by `asset_id` instead of
-gateway and name. `gateway_registry` and `gateway_settings` stay as they are.
+`gateway_registry` and `gateway_settings` stay as they are.
 
 - **The resolved list is output only.** No user and no app edits
-  `datapoints`. A change goes into the type or the machine's settings, and the
-  backend writes the list again.
+  `resolved_datapoints`. A change goes into the type or the machine's own
+  rows, and the backend writes the list again.
+- **Three levels, one shape (D2).** `asset_type_datapoints` is the class,
+  `asset_datapoints` the instance as configured, `resolved_datapoints` the
+  instance resolved. `asset_datapoints` replaces `datapoint_settings`: an
+  empty column means "as the type says"; for an asset without a type the rows
+  are its whole list; `enabled: false` switches a type's datapoint off on one
+  machine.
+- **Datapoint keys (D3).** The core defines and merges `datapoint_id`, `name`,
+  `unit`, `data_type`, `scale`, `semantic`, `values`, `description`,
+  `demo_value`, `demo_variance` and `address`. `address` is text whose meaning
+  the protocol defines. Every other protocol key sits in the JSON column
+  `protocol` (for Modbus `invert`, `word_order`, `byte_order`) and merges per
+  key. The driver decodes and scales; the core only carries the keys.
 - **Addresses belong to the type.** Machines of one model share their register
   map or node IDs. The connection is a record of its own, and what differs per
   machine in an address is a parameter of the asset. A different address on
-  one machine is a deviation in `datapoint_settings`.
+  one machine is a deviation in `asset_datapoints`.
 - **Value meanings are a key of the datapoint.** An optional `values` map says
   what each value of a coded datapoint means. There is no table for status
   codes.
@@ -87,18 +107,20 @@ gateway and name. `gateway_registry` and `gateway_settings` stay as they are.
   gives them. A consuming app decides in its own tables what a state means for
   it.
 - **What consumers read.** Other apps may read frontend tables. They read
-  `assets` for type and location and `datapoints` for everything about a
-  signal, and they never resolve inheritance. The asset id becomes the common
-  key for other apps, and the signal source in the cornerstones has to follow.
+  `asset_instances` for the type and `resolved_datapoints` for
+  everything about a signal, and they never resolve inheritance. The asset id
+  becomes the common key for other apps, and the signal source in the
+  cornerstones has to follow.
 - **Terms.** Datapoint, asset and asset type are the names in tables, code and
-  texts. Store texts say "datapoints (tags)" once. The ISA-95 terms go into the
-  documentation: equipment class, equipment class property, equipment,
-  equipment property.
+  texts. Store texts say "datapoints (tags)" once. The ISA-95 terms go into
+  the documentation:
+  equipment class, equipment class property, equipment, equipment property.
 
 Further decisions of 2026-12-04:
 
 - **Assets without a type.** An asset may exist without a type. Its datapoints
-  are then defined on the asset itself.
+  are then its own rows in `asset_datapoints`, or what the collector discovers
+  (see below).
 - **Scope of types.** Types belong to one collector installation. They are not
   shared between collectors or between projects.
 - **Defining base.** The asset structure of the Industrial Collector is the
@@ -106,8 +128,22 @@ Further decisions of 2026-12-04:
   assets of their own.
 - **Editing.** Types are edited as YAML and through the assistant.
 - **Presets.** Preset rows are marked and cannot be edited.
-- **Names.** The column names `asset_id`, `asset_type_id`, `connection_id`,
-  `parent_asset_id` and `address_params` and the key values are confirmed.
+
+## Ids (D5)
+
+Every id is generated and a name is a label that can change.
+
+- **Assets, connections, asset types:** UUIDs, generated by
+  the "New" form or the assistant.
+- **Rows the migration writes:** a name-based UUID of the app, the old
+  `gateway_id` and the old `asset_name`. A second run produces the same ids.
+- **Presets:** fixed ids that are part of the preset, the same on every
+  installation.
+- **Datapoints:** a short readable id made from the name when the datapoint is
+  created (`glue_temp`), unique within its type or asset and never changed
+  afterwards. A type datapoint has the same id on every machine of the type.
+  Readings are stored as `measurements.data = {datapoint_id: {...}}`, and
+  boards and Data Relay mappings address a value by that path.
 
 ## Connections and assets
 
@@ -117,16 +153,18 @@ is gateway, connection, asset, datapoint.
 - **Why:** meters on one Modbus RTU line share one serial port, small
   controllers accept only a few clients, and one connection lets the collector
   combine the reads of all its machines.
-- **Address parameters:** an asset carries a few named parameters, and the
-  addresses of its type refer to them as placeholders. The backend fills them
-  in when it resolves. Typical parameters: the data block per machine on a
+- **Address parameters (D4):** an asset carries named parameters in
+  `address_params`, a JSON object of text and number values. The addresses of
+  its type refer to them as `{name}` (lower-case letters, digits, underscores;
+  `{{` and `}}` are literal braces). The backend replaces them as plain text
+  in `address` and in the text values of `protocol`, nowhere else. There are
+  no built-in parameters. Typical parameters: the data block per machine on a
   shared PLC, the unit ID on a Modbus bus, the port on an IO-Link master, the
   machine name in an OPC UA path or an MQTT topic.
-- **Identity:** every id is generated, and a name is a label that can change.
-  This holds for assets, connections, asset types and datapoints. An asset
-  reaches its gateway through its connection, so it can be renamed, moved to
-  another connection or put on a replacement gateway and keep its readings.
-- **Status:** `assetstatus` stays per asset. When a connection drops, the
+- **An asset can move.** It reaches its gateway through its connection, so it
+  can be renamed, moved to another connection or put on a replacement gateway
+  and keep its readings.
+- **Status:** `asset_status` is per asset. When a connection drops, the
   gateway sets all of its assets offline.
 - **The simple case:** for one machine on one controller, the board and the
   assistant create the connection and the asset in one step.
@@ -136,7 +174,7 @@ Two identical packers on one line PLC, each with its own data block:
 | | packer-01 | packer-02 |
 | --- | --- | --- |
 | asset_type | packer_p200 | packer_p200 |
-| connection_name | line1_plc | line1_plc |
+| connection | line1_plc | line1_plc |
 | address_params | db: 11 | db: 12 |
 | type address of state | `DB{db}.DBW0` | `DB{db}.DBW0` |
 | resolved address | `DB11.DBW0` | `DB12.DBW0` |
@@ -158,15 +196,44 @@ through an optional `parent_asset_id`, and a pure bracket has no connection.
   the "is part of" tree. The resolver ignores the parent asset.
 - **Datapoints stay with their asset.** Nothing is copied up. An app that
   wants everything about a machine reads the machine and its children.
-- **Location sits on the top asset.** Children leave it empty and take their
-  parent's.
 - **No automatic machine state.** The machine's state is its own state
   datapoint if it has one. Deriving it from the parts is for the consuming app.
-- **Across collector apps:** each collector owns its `assets` table. A parent
-  id may point into another collector's table, and only an app that consumes
-  both collectors sees the whole tree.
+- **Across collector apps (D11):** each collector owns its `asset_instances`
+  table. Because ids are UUIDs, a parent id may point into another collector's
+  table without naming the app, and only an app that consumes both collectors
+  sees the whole tree. Whether other collectors offer the Industrial
+  Collector's assets as parents in their forms is decided in Phase 6.
 - **No cycles:** the board refuses a parent that is the asset itself or one of
   its descendants.
+
+## Plant structure (D12)
+
+Left out for now, decided on 2026-12-07. An asset carries no site, area, line
+or cell, and the contract has no tables or columns for them. When it is taken
+up, each level is an entity and not text on an asset; who owns the entities,
+the Industrial Collector or a master data app, is open. A released table can
+gain columns, so the asset table can get its place later. The preparation is
+kept in D12 of `plc_collector/ASSET_MODEL_DECISIONS.md`.
+
+## Discovery (D10)
+
+In five of the six other collectors the gateway finds datapoints the user
+never wrote (an IODD, an MTConnect probe, a BACnet object list, topics and
+fields seen at runtime), and in four the gateway writes asset rows today.
+
+- **Datapoints:** discovery is a third source of the resolved list, next to
+  the type and the asset's own rows. The adapter hands what it found to the
+  resolver, which writes it with `source: discovered` (the other values are
+  `type` and `asset`). The asset's rows in `asset_datapoints` apply on top.
+  The core caps discovered datapoints per asset at 500 and reports on the
+  asset when it cuts the list.
+- **Assets the gateway finds:** a gateway may create an asset and its
+  connection for a device it found, marked `configured_by: discovery`, and
+  never changes a row afterwards. Generated logins and tokens belong in
+  gateway-written tables.
+- **Per app, in Phase 6:** whether an IO-Link master, an MTConnect agent or an
+  MQTT broker becomes a connection with one asset per device behind it, and
+  whether a discovered list can be saved as a type.
 
 ## Example: a carton packer
 
@@ -182,60 +249,57 @@ in `asset_type_datapoints`.
 | packer_p200 | glue_temp | °C | |
 
 The assets packer-01 and packer-02 on gateway 4711 are of type packer_p200.
-The backend writes four rows per machine into `datapoints`: state with the
-values 0 to 4, carton_count, speed and glue_temp. A reading of state 4 on
-packer-02 is stored as 4 in `measurements`. An app reads its meaning from the
-`values` of that machine's state row in `datapoints`.
+The backend writes four rows per machine into `resolved_datapoints`: state
+with the values 0 to 4, carton_count, speed and glue_temp. A reading of state
+4 on packer-02 is stored as 4 in `measurements`. An app reads its meaning from
+the `values` of that machine's state row in `resolved_datapoints`.
 
 ## Required changes in collector_core
 
-A breaking release; every collector re-pins to it. Existing Industrial
-Collector installs are migrated; see "Migration of existing installs" in
-`plc_collector/ASSET_MODEL_PLAN.md`.
+A breaking release, 4.0; every collector re-pins to it and migrates its
+installs.
 
-- **New frontend tables:** `asset_types`, `asset_type_datapoints` and
-  `connections` in the data template, written by the board and the assistant
-  through config_core.
-- **Asset columns:** `assets` gains `asset_id` as its key, with `asset_name`
-  as a changeable label, and `asset_type_id`, `connection_id`,
-  `parent_asset_id`, `address_params`, `site`, `area`, `line`, `cell` and
-  `description`. Every table that names an asset uses `asset_id`:
-  `measurements`, `datapoints`, `datapoint_settings` and `assetstatus`.
-  Connections and asset types get generated ids in the same way. Preset rows
-  ship with their ids, so a preset type has the same id on every installation.
-  The connection settings move to `connections`. `assets.datapoint_spec` is
-  removed, because the datapoint definition moves to the type.
-- **Datapoint keys:** one row per datapoint in `asset_type_datapoints`. The
-  core owns name, unit, data type, scale, semantic and values. The address and
-  the other protocol keys stay protocol-defined, and the core passes them
-  through unparsed, as it does with `datapoint_spec` today.
-- **Value map:** a new optional key `values` on a datapoint maps a value to
-  the state name the preset or the user gives. `measurements` keeps the raw
-  value.
+- **New tables in the contract:** `asset_types`, `asset_type_datapoints`,
+  `connections`, `asset_instances`, `asset_datapoints` (frontend, written by
+  the board and the assistant through config_core) and `resolved_datapoints`,
+  `asset_status` (backend). `measurements` gains `asset_id` and keeps
+  `gateway_id` and `asset_name`, filled with the gateway of the asset's
+  connection and the asset's name at the time of the reading (D6, D9).
+- **Old tables:** `assets`, `datapoints`, `datapoint_settings` and
+  `assetstatus` stay in the contract unchanged. The core reads them only in
+  the migration.
+- **Sessions per connection:** the collector opens one session per connection
+  and reads the resolved datapoints of all assets on it. The protocol seam
+  changes from one asset to one connection with its assets.
+  `assets.datapoint_spec` has no successor: the datapoint definition is the
+  type's or the asset's rows.
 - **Resolver:** the backend on the gateway walks the parent chain of the
   asset's type, if it has one, and merges by datapoint. A derived type adds
-  datapoints and overrides single keys, and `values` merge per value. Then the
-  asset's address parameters are filled in, the machine's
-  `datapoint_settings` are applied and the result is written to `datapoints`.
-- **Address parameters:** a placeholder such as `{db}` in an address is
-  replaced as plain text, so the core still does not parse protocol addresses.
+  datapoints and overrides single columns; `values` merge per value and
+  `protocol` per key. Discovered datapoints join as a third source. Then the
+  asset's address parameters are filled in, its `asset_datapoints` rows are
+  applied and the result is written to `resolved_datapoints`.
 - **Triggers:** the resolver runs again when a type, a type datapoint, an
-  asset or a setting changes. A change to a type reaches every asset of that
-  type and of the types derived from it.
+  asset or one of its datapoint rows changes. A change to a type reaches every
+  asset of that type and of the types derived from it.
 - **Errors:** a missing parent, a cycle or a missing address parameter leaves
   the last resolved list in place and is reported on the asset.
-- **Deviations per machine:** `datapoint_settings` holds an asset's own
-  datapoint rows. For an asset with a type they override single keys or add
-  datapoints. For an asset without a type they are its whole list. Typical
-  deviations: switched off, a different address, a different values map.
+- **Value map:** the optional `values` on a datapoint maps a value to the
+  state name the preset or the user gives. `measurements` keeps the raw value.
 - **Presets:** a preset is a set of rows for the two type tables. The rows
   carry the preset's name and version, so a newer preset can replace them
   without touching the customer's derived types. Preset rows cannot be
   edited; a customer changes one by deriving a type.
-- **Collection:** the collector opens one session per connection and reads
-  the resolved `datapoints` rows of all assets on it, no longer an asset's own
-  spec.
-- **Status:** `assetstatus` stays per asset. A dropped connection sets all of
+- **Migration framework:** at its first start on the new version the gateway
+  migrates the connections it collects from the old tables into the new ones,
+  with ids derived from the old key and `configured_by: migration`. The app
+  supplies the mapping of its columns.
+- **Mixed versions (D7):** an update changes tables and board for the whole
+  project at once, but each gateway only when it is online. A gateway on the
+  old version keeps following the old tables and keeps collecting; its
+  readings carry no `asset_id`. The version it writes into
+  `gateway_registry.info` lets the board mark it as not updated.
+- **Status:** `asset_status` is per asset. A dropped connection sets all of
   its assets offline.
 
 ## Affected apps
@@ -244,7 +308,7 @@ Checked on 2026-12-07 in the ironflock-apps workspace. The milestones in
 `plc_collector/ASSET_MODEL_PLAN.md` say when each one moves.
 
 **Collectors on collector_core.** The release is breaking, so each one
-adopts the new tables (`asset_id`, `connections`, types) when it re-pins, and
+adds the new tables (keyed by `asset_id`, with connections and types) when it re-pins, and
 each one with installs in production needs a migration like the Industrial
 Collector's.
 
@@ -252,7 +316,7 @@ Collector's.
 | --- | --- | --- |
 | Industrial Collector (plc_collector) | 3.0.1 | M1 to M3 |
 | IO-Link, MTConnect, BACnet, MQTT, REST Collector | 3.0.1 | M4 |
-| TRUMPF QDS | 3.0.1 | M4 |
+| TRUMPF QDS | 3.0.1, but still on v2's five-table layout, with 15 further tables that carry `asset_name` | M4 |
 
 The Modbus Collector (core 2.9.1) retires and does not move. The CAN Collector
 is a plan only and starts on the new model.
@@ -265,12 +329,13 @@ asset types and assets keyed by `asset_id` before the Industrial Collector can
 move, so they are part of M1.
 
 **Data Relay.** It pins collector_core 3.0.1 but uses only its error class,
-and its own tables stay as they are. What changes is what it sends: its
-streams relay a collector's `measurements` (for example `PLCCollector` /
-`measurements`). When rows carry `asset_id` instead of `gateway_id` and
-`asset_name`, the external systems that receive them (ERP, MES, SCADA) get a
-different payload. It has to be ready when the Industrial Collector moves
-(M1).
+and its own tables stay as they are. Its streams relay a collector's
+`measurements` with mappings the user writes, such as `${row.asset_name}`.
+Because readings keep `asset_name` and `gateway_id` (D9), existing mappings
+deliver what they did. A stream that reads one of the four old tables goes
+quiet after the migration and has to be pointed at the new one. A test over
+the migration and the documentation are due when the Industrial Collector
+moves (M1).
 
 **Apps that read collector tables.**
 
@@ -294,20 +359,22 @@ change.
 
 ## Open decisions
 
-The data model is decided. These points remain:
+The decisions of 2026-12-07 are in `plc_collector/ASSET_MODEL_DECISIONS.md`
+(D1 to D13), with the facts and the options that were not taken. Still open:
 
-- An asset's own datapoint rows live in `datapoint_settings`, also for an
-  asset without a type; to be checked against the table as built.
-- Which datapoint keys the core owns and which stay protocol-defined.
-- Address parameters as `{name}` placeholders that the core replaces as plain
-  text.
-- How collectors that discover their datapoints (IO-Link, MQTT, BACnet) fill
-  the datapoint list of an asset without a type.
-- How assets of the other collectors attach to the Industrial Collector's
-  asset structure.
+- How a machine builder ships a type to another installation, and how a new
+  type version reaches machines already in the field. Decided before Phase 5
+  (D13).
+- Per app, in Phase 6: what a connection and an asset are in each of the other
+  collectors, whether a discovered list can be saved as a type, and whether
+  other collectors offer the Industrial Collector's assets as parents (D10,
+  D11).
+- The plant structure: where an asset stands, and who owns sites, areas,
+  lines and cells (D12, left out for now).
 - Types that define their parts, so that creating a machine creates its
   assets: left out for now.
-- How a machine builder ships a type to another installation, and how a new
-  type version reaches machines already in the field.
-- Data Relay: map the new rows to the old payload for existing consumers, or
-  send the new shape and have customers adapt.
+- A master data app for the portfolio, to whose assets a collector's assets
+  could map: not part of this plan (D14). Asset Administration Shell: shelved
+  (D15).
+- What IronFlock does with a table that a release removes from its template.
+  Until that is known, no table is removed.
