@@ -509,6 +509,13 @@ Every row carries `configured_by: "migration"` and `deleted: false`.
   left out. An id given twice is one datapoint, the later entry applied over
   the earlier one, column by column. Both are reported once, when the rows
   are written. Keys that are no datapoint columns are ignored.
+- **What the hook leaves out.** Only the app can read its old spec, so only
+  it knows which entries the old version skipped, or that a spec could not
+  be read at all. The hook says so in `left_out`, a list of texts next to
+  `connection` and `datapoints`. The core reports them with the asset's
+  name, once, when it writes the asset's rows, in one message with the
+  datapoints it left out itself. So an asset with a broken spec is still
+  carried over, with the datapoints the old version collected.
 - **Readings.** After the migration a reading carries the derived `asset_id`,
   the same `asset_name` as before (the asset keeps its name) and the same
   `gateway_id`. A filter on `gateway_id` and `asset_name` finds the readings
@@ -632,9 +639,11 @@ collector = Collector(device_name=DEVICE_NAME, device_key=DEVICE_KEY,
   the app's columns) to the app's connection columns and the datapoints the
   row defines, with the contract's column names. `change_detection` may be
   given per datapoint; the switch row overrides it. Return None for an asset
-  that is not carried over. The hook is called at every start for every live
-  old asset, so it must be cheap and give the same result for the same row.
-  It may be a coroutine function.
+  that is not carried over. `left_out`, a list of texts, says what of the old
+  row the hook did not carry over and why; the core reports it once with the
+  asset's name. The hook is called at every start for every live old asset,
+  so it must be cheap and give the same result for the same row. It may be a
+  coroutine function.
 - **`migration_switch_table`**, where the old switches are (see
   [What is read](#what-is-read)). Another value is refused by the
   constructor.

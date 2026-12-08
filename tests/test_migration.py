@@ -796,6 +796,63 @@ async def test_datapoints_without_an_id_are_left_out_and_a_double_id_is_one_data
     assert not fake.reported
 
 
+async def test_what_the_hook_left_out_of_an_old_row_is_reported_once_with_the_assets_name():
+    """The app reads the old spec; only it knows which entries the old
+    version skipped, or that the spec could not be read at all."""
+    class Partial(Migrating):
+        def migrate_asset(self, old_asset):
+            mapping = super().migrate_asset(old_asset)
+            name = old_asset["asset_name"]
+            if name == "Press 1":
+                mapping["left_out"] = ["duplicate name: T", "", None, "entry without an address"]
+                mapping["datapoints"].append({"name": "no id"})
+            elif name == "Press 2":
+                mapping = {**mapping, "datapoints": [], "left_out": "the spec is not valid YAML"}
+            return mapping
+
+    fake = FakeIF(rows={"assets": [old_asset("Press 1"), old_asset("Press 2"), old_asset("Press 3")]})
+    c = migrating(fake, Partial())
+    await start(c)
+    await stop(c)
+    # every asset is carried over, with what the hook did return
+    assert sorted(row["name"] for row in fake.writes("connections")) == ["Press 1", "Press 2", "Press 3"]
+    assert sorted(row["name"] for row in fake.writes("asset_instances")) == ["Press 1", "Press 2", "Press 3"]
+    assert [row["asset_id"] for row in fake.writes("asset_datapoints")] == [
+        ids("Press 1")[1], ids("Press 3")[1]]
+    warnings = sorted(r for r in fake.reported if r[1] == "warn")
+    assert [w[2] for w in warnings] == [
+        "'Press 1' was carried over to the asset model, but not all of its datapoints.",
+        "'Press 2' was carried over to the asset model, but not all of its datapoints."]
+    # the hook's texts first, in its order, then what the core left out
+    assert warnings[0][0] == (
+        "Press 1: carried over to the asset model, but: duplicate name: T; "
+        "entry without an address; 1 datapoint(s) without a datapoint_id were left out")
+    assert warnings[1][0] == (
+        "Press 2: carried over to the asset model, but: the spec is not valid YAML")
+
+    # said when the rows are written, not at every later start
+    fake.reported.clear()
+    second = migrating(fake, Partial())
+    await start(second)
+    await stop(second)
+    assert not fake.reported
+
+
+@pytest.mark.parametrize("left_out", [{"t": "why"}, 7])
+async def test_left_out_of_the_wrong_shape_skips_the_asset_like_any_wrong_mapping(left_out):
+    class Odd(Migrating):
+        def migrate_asset(self, old_asset):
+            return {**super().migrate_asset(old_asset), "left_out": left_out}
+
+    fake = FakeIF(rows={"assets": [old_asset()]})
+    c = migrating(fake, Odd())
+    await start(c)
+    await stop(c)
+    assert not config_writes(fake)
+    warnings = [r for r in fake.reported if r[1] == "warn"]
+    assert len(warnings) == 1 and "left_out" in warnings[0][0]
+
+
 async def test_braces_in_an_old_address_stay_literal():
     fake = FakeIF(rows={"assets": [old_asset(tags=[
         tag("t", "ns=2;s={Line}.Temp", protocol={"path": "{a}/b}", "slave_id": 3}),

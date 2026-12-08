@@ -314,6 +314,11 @@ class ProtocolAdapter(ABC):
           ``protocol``), and ``change_detection`` when the spec says so.
           Other keys are ignored. Empty or missing for an asset whose
           datapoints the device describes.
+        - ``left_out`` (optional): texts, or one text, that say what of the
+          old row the hook did not carry over and why (an entry of the spec
+          the old version skipped, a spec it could not read). The core
+          reports them once with the asset's name, when it writes the
+          asset's rows, like the datapoints it leaves out itself.
 
         Write addresses as they are: the core doubles the braces in
         ``address`` and in the text values of ``protocol``, so nothing in an

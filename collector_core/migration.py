@@ -180,10 +180,11 @@ def old_switches(rows, gateway_id):
 class MigratedAsset:
     """The rows one old asset becomes, without ``tsp``.
 
-    ``left_out`` says which of the hook's datapoints did not become a row of
-    their own (no ``datapoint_id``, an id given twice), for the operator;
-    ``ignored`` names the keys of the hook's datapoints that are no
-    datapoint columns, for the log."""
+    ``left_out`` says what of the old asset did not become a row of its own,
+    for the operator: first what the hook says it left out of the old row
+    (its ``left_out``), then the hook's datapoints the core left out (no
+    ``datapoint_id``, an id given twice). ``ignored`` names the keys of the
+    hook's datapoints that are no datapoint columns, for the log."""
 
     connection: dict
     asset: dict
@@ -225,7 +226,9 @@ def migrated_rows(app_name, gateway_id, old_asset, mapping, switches=None, disco
 
     - ``gateway_id``: the gateway's device key, as the rows carry it.
     - ``mapping``: what the app's ``migrate_asset`` returned,
-      ``{"connection": {the app's connection columns}, "datapoints": [...]}``.
+      ``{"connection": {the app's connection columns}, "datapoints": [...]}``,
+      and optionally ``"left_out"``: texts (or one text) that say what of the
+      old row the hook did not carry over, and why.
     - ``switches``: the asset's old switch rows, ``{datapoint_id: row}``.
     - ``discovers``: whether the app's adapter discovers datapoints. Only
       then a switch row of a datapoint the hook did not return is carried
@@ -235,8 +238,9 @@ def migrated_rows(app_name, gateway_id, old_asset, mapping, switches=None, disco
     Core columns win over the hook's. A datapoint without a ``datapoint_id``
     is left out; an id given twice is one datapoint, the later entry applied
     over the earlier one. Every datapoint row has the same columns, ``None``
-    where nothing is set. Raises ``TypeError`` when ``mapping`` has the wrong
-    shape and ``ValueError`` when an id cannot be made."""
+    where nothing is set. The hook's ``left_out`` texts come first in the
+    result's ``left_out``. Raises ``TypeError`` when ``mapping`` has the
+    wrong shape and ``ValueError`` when an id cannot be made."""
     name = _name(old_asset.get("asset_name"), "asset_name")
     connection_id = migrated_connection_id(app_name, gateway_id, name)
     asset_id = migrated_asset_id(app_name, gateway_id, name)
@@ -248,6 +252,11 @@ def migrated_rows(app_name, gateway_id, old_asset, mapping, switches=None, disco
     listed = mapping.get("datapoints") or []
     if not isinstance(listed, (list, tuple)):
         raise TypeError(f"migrate_asset returned {type(listed).__name__} as the datapoints, not a list")
+    notes = mapping.get("left_out") or []
+    if isinstance(notes, str):
+        notes = [notes]
+    if not isinstance(notes, (list, tuple)):
+        raise TypeError(f"migrate_asset returned {type(notes).__name__} as left_out, not a list of texts")
 
     connection = {
         column: value
@@ -309,7 +318,7 @@ def migrated_rows(app_name, gateway_id, old_asset, mapping, switches=None, disco
         for datapoint_id, columns in set_columns.items()
     ]
 
-    left_out = []
+    left_out = [str(note) for note in notes if not _empty(note)]
     if without_id:
         left_out.append(f"{without_id} datapoint(s) without a datapoint_id were left out")
     if twice:

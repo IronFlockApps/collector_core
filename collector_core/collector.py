@@ -1155,9 +1155,10 @@ class Collector:
         )
 
     async def _migration_notes(self, name, plan):
-        """What became of the datapoints ``migrate_asset`` returned for an
-        asset whose rows were just written: keys that are no datapoint
-        columns are printed, datapoints that were left out are reported."""
+        """What became of an old asset whose rows were just written: keys of
+        the hook's datapoints that are no datapoint columns are printed;
+        what the hook left out of the old row (its ``left_out``) and the
+        datapoints the core left out are reported."""
         if plan.ignored:
             print(f"migration: '{name}': ignored the datapoint keys {', '.join(plan.ignored)}")
         if not plan.left_out:

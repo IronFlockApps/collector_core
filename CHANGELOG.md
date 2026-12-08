@@ -4,6 +4,18 @@ Releases of `ironflock-collector-core`. A release is a `vX.Y.Z` tag of this
 repository; collector apps pin a tag. Versions before 4.0.0 are described by
 their tags and commit messages only.
 
+## Unreleased
+
+### Added
+
+- `migrate_asset` may return `left_out` next to `connection` and
+  `datapoints`: a list of texts (or one text) that say what of the old row
+  the app did not carry over and why, for example an entry of the old spec
+  that the old version skipped, or a spec it could not read. The core
+  reports them with the asset's name, once, when it writes the asset's rows,
+  in the same message as the datapoints it leaves out itself. Without the
+  key nothing changes.
+
 ## 4.0.0 (2026-12-07)
 
 A breaking release: the asset model replaces the model of v3, in which one

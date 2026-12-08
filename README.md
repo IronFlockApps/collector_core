@@ -177,7 +177,10 @@ In the app:
    and implement `migrate_asset(old_asset)` in the adapter. It maps one live
    row of the old `assets` table to the app's connection columns and the
    datapoints of its `datapoint_spec`, or returns None for an asset that is
-   not carried over. Set `migration_switch_table` to `"datapoints"` for an
+   not carried over. It may add `left_out`, a list of texts that say what of
+   the old row it did not carry over (an entry the old version skipped, a
+   spec it could not read); the core reports them once with the asset's
+   name. Set `migration_switch_table` to `"datapoints"` for an
    app whose switches are on the old `datapoints` table, or to `None` for an
    app without switches; the default is `"datapoint_settings"`. The core then
    does the rest:
