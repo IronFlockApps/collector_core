@@ -17,6 +17,11 @@ Version 4.0 is a breaking release. It replaces the model of v3 (one `assets`
 row is one connection, keyed by `gateway_id` and `asset_name`) with the asset
 model. See [Migrating from v3](#migrating-from-v3).
 
+Version 5.0 takes type inheritance and the asset tree out of that model
+before an app released on it: the columns `asset_types.parent_type_id` and
+`asset_instances.parent_asset_id` leave the tables. See
+[CHANGELOG.md](CHANGELOG.md).
+
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the core contract, the data model
 and the per-protocol mapping. The canonical table structure every app must
 provide in its backend ships as
@@ -59,7 +64,7 @@ in the migration, at their start.
 
 ```
 # requirements.txt
-ironflock-collector-core @ git+https://github.com/IronFlockApps/collector_core.git@v4.0.0
+ironflock-collector-core @ git+https://github.com/IronFlockApps/collector_core.git@v5.0.0
 ```
 
 ```python
@@ -223,7 +228,7 @@ There is no PyPI package: collector apps install the core straight from this Git
 repo and pin a tag (always pin a tag, not `@main`, for reproducible builds):
 
 ```
-ironflock-collector-core @ git+https://github.com/IronFlockApps/collector_core.git@v4.0.0
+ironflock-collector-core @ git+https://github.com/IronFlockApps/collector_core.git@v5.0.0
 ```
 
 So a release is a version bump committed on `main` plus a matching `vX.Y.Z` tag,
@@ -279,14 +284,14 @@ outages, and the outage report on recovery comes from it.
 5. Tag and push (tag == `pyproject.toml` version):
 
    ```bash
-   git tag v4.0.0
+   git tag v5.0.0
    git push origin main --tags
    ```
 
    `just release X.Y.Z` does steps 2, 4 and 5: it runs the tests, bumps the
    version, commits, tags and pushes, and only from a clean `main`.
 
-6. Re-pin each consuming app's `requirements.txt` to `@v4.0.0` (and bump its
+6. Re-pin each consuming app's `requirements.txt` to `@v5.0.0` (and bump its
    `ironflock` pin if this release raised the minimum), then redeploy.
 
 ### Re-pin the consuming apps
@@ -305,7 +310,7 @@ In one app, install the new tag and smoke-test in demo mode before rolling out:
 
 ```bash
 pip install --force-reinstall \
-  "ironflock-collector-core @ git+https://github.com/IronFlockApps/collector_core.git@v4.0.0"
+  "ironflock-collector-core @ git+https://github.com/IronFlockApps/collector_core.git@v5.0.0"
 ```
 
 ## LICENSE

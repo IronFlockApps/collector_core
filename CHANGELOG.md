@@ -4,7 +4,12 @@ Releases of `ironflock-collector-core`. A release is a `vX.Y.Z` tag of this
 repository; collector apps pin a tag. Versions before 4.0.0 are described by
 their tags and commit messages only.
 
-## Unreleased
+## 5.0.0 (2026-12-08)
+
+A breaking release for the table contract: two columns of 4.0.0 are removed.
+No app released on 4.0.0, so no installed table has them. An app that
+re-pins from 4.0.0 removes the two columns from its `data-template.yml`;
+nothing else changes for it.
 
 ### Added
 
