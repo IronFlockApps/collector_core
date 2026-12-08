@@ -155,17 +155,13 @@ def test_a_deleted_type_fails_and_names_it():
     assert result.detail == "The asset type P200 was deleted."
 
 
-def test_a_parent_type_is_not_merged_yet():
-    types = {**TYPES, "P200": {"asset_type_id": "P200", "parent_type_id": "packer"},
-             "packer": {"asset_type_id": "packer"}}
+def test_only_the_assets_own_type_gives_datapoints():
+    # Types are flat: the rows of another type never reach the asset.
+    types = {**TYPES, "packer": {"asset_type_id": "packer"}}
     datapoints = {**type_rows(glue_temp={}),
                   "packer": {"speed": {"asset_type_id": "packer", "datapoint_id": "speed"}}}
     result = resolve(packer(), type_datapoints=datapoints, types=types)
     assert result.detail == "" and list(result.datapoints) == ["glue_temp"]
-
-
-def test_the_type_chain_is_the_type_alone():
-    assert resolver.type_chain("P200", {"P200": {"parent_type_id": "packer"}}) == ["P200"]
 
 
 # ------------------------------------------------------ address parameters

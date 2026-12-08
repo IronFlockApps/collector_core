@@ -381,13 +381,12 @@ data:
     # changes. configured_by is board | agent | migration | discovery.
     # ------------------------------------------------------------------
 
-    # Class level. An asset type says what a kind of machine has. Types form the "is a kind of" tree
-    # through parent_type_id; a type holds only what it adds or changes against its parent. No dropAfter
-    # on the tables users write: nothing rewrites an unchanged row.
+    # Class level. An asset type says what a kind of machine has. Types are flat: a type does not derive
+    # from another type. No dropAfter on the tables users write: nothing rewrites an unchanged row.
     - tablename: asset_types
       description: >-
-        The asset types - what a kind of machine has - keyed by asset_type_id. A type with a parent holds only what
-        it adds or changes against the parent. Written by the board's type forms (configured_by board) and the AI
+        The asset types - what a kind of machine has - keyed by asset_type_id. A type holds its whole datapoint
+        list; it does not derive from another type. Written by the board's type forms (configured_by board) and the AI
         assistant (configured_by agent). Gateways follow the table and never write it.
       chunkTimeInterval: 1 month
       maintainLatestFlagFor: [asset_type_id]
@@ -404,10 +403,6 @@ data:
           name: Name
           description: >-
             Label of the type, shown on the board. It can change.
-          dataType: string
-        - id: parent_type_id
-          name: Parent Type ID
-          description: The asset type this one is a kind of (asset_types.asset_type_id); empty for a type without a parent.
           dataType: string
         - id: description
           name: Description
@@ -435,8 +430,7 @@ data:
 
     - tablename: asset_type_datapoints
       description: >-
-        The datapoints of each asset type, keyed by (asset_type_id, datapoint_id): the datapoints a type adds, and
-        for a datapoint of its parent only the columns it changes (an empty column means as the parent says).
+        The datapoints of each asset type, keyed by (asset_type_id, datapoint_id).
         Written by the board's type forms (configured_by board) and the AI assistant (configured_by agent). Gateways
         follow the table and never write it.
       chunkTimeInterval: 1 month
@@ -454,7 +448,7 @@ data:
           name: Datapoint ID
           description: >-
             Short readable id of the datapoint (glue_temp), made from its name when it is created, unique within the
-            type chain and never changed. The same on every asset of the type; readings are stored under it.
+            type and never changed. The same on every asset of the type; readings are stored under it.
           dataType: string
         - id: name
           name: Name
@@ -485,7 +479,7 @@ data:
           name: Value Meanings
           description: >-
             For a coded datapoint, what each value means: a JSON object from value to text, {"0": "stopped", "1":
-            "running"}. Merged per value along the type chain.
+            "running"}. An asset's own row merges into the type's per value.
           dataType: json
         - id: description
           name: Description
@@ -514,7 +508,7 @@ data:
           name: Protocol Keys
           description: >-
             Further keys the protocol needs for this datapoint, as a JSON object (the app defines them, for example
-            a Modbus register's word_order). Merged per key along the type chain. Text values may contain {name}
+            a Modbus register's word_order). An asset's own row merges into the type's per key. Text values may contain {name}
             address parameters.
           dataType: json
         - id: configured_by
@@ -525,8 +519,7 @@ data:
         - id: deleted
           name: Deleted Flag
           description: >-
-            True removes the row: the datapoint when this type added it, the changes when it belongs to a parent.
-            Missing/null means live.
+            True removes the datapoint from the type. Missing/null means live.
           dataType: boolean
 
     # Instance level, as configured. The chain is gateway, connection, asset, datapoint: a connection is
@@ -619,12 +612,6 @@ data:
           description: >-
             The asset's type (asset_types.asset_type_id). Empty for an asset without a type, whose datapoints are
             its own rows in asset_datapoints or what the gateway discovers.
-          dataType: string
-        - id: parent_asset_id
-          name: Parent Asset ID
-          description: >-
-            The asset this one is part of; empty for a machine of its own. It may be an asset of another collector
-            app. Never the asset itself or one of its parts.
           dataType: string
         - id: connection_id
           name: Connection ID
@@ -768,7 +755,7 @@ data:
     # gateway rewrites the latest rows it owns before they age out.
     - tablename: resolved_datapoints
       description: >-
-        The complete, concrete datapoint list of every asset, keyed by (asset_id, datapoint_id): the type chain,
+        The complete, concrete datapoint list of every asset, keyed by (asset_id, datapoint_id): the type's rows,
         what the gateway discovered and the asset's own rows merged, with address parameters filled in. Written only
         by the gateway of the asset's connection, again whenever a type, the asset or one of its rows changes.
         Output only: a change goes into the type or the asset's own rows. Boards and other apps read everything
@@ -866,7 +853,7 @@ data:
         - id: source
           name: Source
           description: >-
-            Where the datapoint comes from - "type" (the asset's type chain), "discovered" (found by the gateway on
+            Where the datapoint comes from - "type" (the asset's type), "discovered" (found by the gateway on
             the device) or "asset" (only the asset's own row defines it).
           dataType: string
         - id: deleted

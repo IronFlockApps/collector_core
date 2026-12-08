@@ -21,9 +21,8 @@ A later source overrides an earlier one column by column; an empty column
 placeholders in ``address`` and in the top-level text values of ``protocol``
 are filled from the asset's ``address_params``.
 
-The type's own rows are used, without its parent chain: walking
-``parent_type_id`` belongs in :func:`type_chain`, which today returns the type
-alone.
+Types are flat: a type holds its whole datapoint list and does not derive
+from another type.
 """
 
 import json
@@ -145,32 +144,26 @@ def merge_datapoint(earlier, later):
 # ---------------------------------------------------------------- sources
 
 
-def type_chain(asset_type_id, types):
-    """The ids of the types whose datapoint rows make up the list of an
-    asset of type ``asset_type_id``, root first.
-
-    Today this is the type alone, even when it has a ``parent_type_id``.
-    Walking the parent chain (a missing parent, a cycle) goes here.
-    Raises :class:`ResolveError` when the type does not exist or was
-    deleted."""
+def live_type(asset_type_id, types):
+    """The id of the asset's type, checked: raises :class:`ResolveError`
+    when the type does not exist or was deleted."""
     row = (types or {}).get(asset_type_id)
     if row is None:
         raise ResolveError(f"The asset type {asset_type_id} does not exist.")
     if is_deleted(row):
         raise ResolveError(f"The asset type {asset_type_id} was deleted.")
-    return [asset_type_id]
+    return asset_type_id
 
 
-def type_datapoints_of(chain, type_datapoints):
-    """The merged live datapoint rows of the types in ``chain`` (root
-    first): ``{datapoint_id: row}``. A deleted row is left out."""
-    merged = {}
-    for asset_type_id in chain:
-        for datapoint_id, row in ((type_datapoints or {}).get(asset_type_id) or {}).items():
-            if _empty(datapoint_id) or is_deleted(row):
-                continue
-            merged[datapoint_id] = merge_datapoint(merged.get(datapoint_id, _blank()), row)
-    return merged
+def type_datapoints_of(asset_type_id, type_datapoints):
+    """The live datapoint rows of the type: ``{datapoint_id: row}``, every
+    datapoint column present. A deleted row is left out."""
+    rows = {}
+    for datapoint_id, row in ((type_datapoints or {}).get(asset_type_id) or {}).items():
+        if _empty(datapoint_id) or is_deleted(row):
+            continue
+        rows[datapoint_id] = merge_datapoint(_blank(), row)
+    return rows
 
 
 def discovered_datapoints(discovered, type_ids=()):
@@ -326,7 +319,7 @@ def resolve(asset, own_rows, types=None, type_datapoints=None, discovered=None):
         from_type = {}
         asset_type_id = asset.get("asset_type_id")
         if not _empty(asset_type_id):
-            from_type = type_datapoints_of(type_chain(asset_type_id, types), type_datapoints)
+            from_type = type_datapoints_of(live_type(asset_type_id, types), type_datapoints)
         found, detail = discovered_datapoints(discovered, from_type)
         own = {
             datapoint_id: row

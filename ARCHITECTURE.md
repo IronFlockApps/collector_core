@@ -55,10 +55,10 @@ its parts; an asset type says what a kind of machine has.
 |---|---|---|---|
 | `gateway_registry` | the gateway, about itself (the board writes only delete rows) | gateway_id | tsp, gateway_id, gateway_name, info (json), url (json), deleted |
 | `gateway_settings` | the board | gateway_id | tsp, gateway_id, store_data, buffer_size |
-| `asset_types` | the board and the AI assistant | asset_type_id | tsp, asset_type_id, name, parent_type_id, description, preset, preset_version, configured_by, deleted |
+| `asset_types` | the board and the AI assistant | asset_type_id | tsp, asset_type_id, name, description, preset, preset_version, configured_by, deleted |
 | `asset_type_datapoints` | the board and the AI assistant | asset_type_id, datapoint_id | tsp, asset_type_id, datapoint_id, the datapoint columns, configured_by, deleted |
 | `connections` | the board and the AI assistant; the gateway once per row it creates | connection_id | tsp, connection_id, name, gateway_id, collect_interval, enabled, demo_mode, configured_by, deleted |
-| `asset_instances` | the board and the AI assistant; the gateway once per row it creates | asset_id | tsp, asset_id, name, asset_type_id, parent_asset_id, connection_id, address_params (json), description, enabled, configured_by, deleted |
+| `asset_instances` | the board and the AI assistant; the gateway once per row it creates | asset_id | tsp, asset_id, name, asset_type_id, connection_id, address_params (json), description, enabled, configured_by, deleted |
 | `asset_datapoints` | the board and the AI assistant; the gateway once, with an asset it migrates | asset_id, datapoint_id | tsp, asset_id, datapoint_id, the datapoint columns, change_detection, configured_by, deleted |
 | `resolved_datapoints` | the gateway of the asset's connection | asset_id, datapoint_id | tsp, asset_id, datapoint_id, gateway_id, connection_id, the datapoint columns, change_detection, source, deleted |
 | `asset_status` | the gateway of the asset's connection | asset_id | tsp, asset_id, asset_name, gateway_id, connection_id, status, detail, resolve_detail, deleted |
@@ -78,8 +78,9 @@ nothing to the datapoint tables: what a protocol needs per datapoint beyond
   that never changes, and readings are stored under it.
 - **Three levels.** `asset_type_datapoints` is the class, `asset_datapoints`
   the instance as configured, `resolved_datapoints` the instance resolved. An
-  empty column means "as the parent type says" on the first level and "as the
-  type says" on the second.
+  empty column on the second level means "as the type says". Types are flat:
+  a type holds its whole datapoint list and does not derive from another
+  type, and an asset does not contain other assets.
 - **No switch per datapoint.** A connection and an asset can be paused
   (`enabled`); a single datapoint cannot. v3's `datapoint_settings.enabled`
   has no successor.
@@ -184,7 +185,7 @@ connection follows the row.
 - **address_params** — the values of the `{name}` placeholders in the
   asset's addresses (see [Address parameters](#address-parameters)). A
   change resolves the list again and discovers the asset again.
-- `parent_asset_id` and `description` are not used by the resolver.
+- `description` is not used by the resolver.
 
 ### asset_types, asset_type_datapoints, asset_datapoints
 
@@ -219,8 +220,7 @@ returns the rows (`asset_id`, `datapoint_id`, the datapoint columns,
   `change_detection` comes only from the asset's own row.
 - **source** is `type` when the type has the datapoint, else `discovered`
   when discovery found it, else `asset`.
-- **The type.** Only the type's own rows are used; its `parent_type_id` is
-  not followed yet (`resolver.type_chain` returns the type alone). An asset
+- **The type.** The asset's type gives its rows; no other type does. An asset
   without a type has the discovered and its own datapoints. An asset whose
   `asset_type_id` names a type that does not exist or was deleted cannot be
   resolved; the message names the type id.

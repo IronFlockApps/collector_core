@@ -16,6 +16,19 @@ their tags and commit messages only.
   in the same message as the datapoints it leaves out itself. Without the
   key nothing changes.
 
+### Removed
+
+- Type inheritance and the asset tree. The columns `asset_types.parent_type_id`
+  and `asset_instances.parent_asset_id` leave the table contract; 4.0.0
+  defined them and never read them. A type holds its whole datapoint list
+  and does not derive from another type, and an asset does not contain other
+  assets. Classes with inheritance and the structure of machines and plants
+  belong to a master data app, which can write flat types into a collector.
+  An app that copied the 4.0.0 tables removes the two columns from its
+  `data-template.yml`.
+- `resolver.type_chain`. `resolver.live_type` checks an asset's type, and
+  `resolver.type_datapoints_of` takes one type id.
+
 ## 4.0.0 (2026-12-07)
 
 A breaking release: the asset model replaces the model of v3, in which one
