@@ -4,6 +4,19 @@ Releases of `ironflock-collector-core`. A release is a `vX.Y.Z` tag of this
 repository; collector apps pin a tag. Versions before 4.0.0 are described by
 their tags and commit messages only.
 
+## Unreleased
+
+### Changed (descriptions only, no code and no column)
+
+- `data-template.yml` and `ARCHITECTURE.md` say how a preset's own types and
+  a user's copies of them differ (config_core 3.2, plc_collector WP-5.1):
+  both carry `preset` and `preset_version`; a preset's own type is the one
+  the app loaded (`configured_by: preset`) and is not edited, a copy
+  (`configured_by` board or agent) records the preset and the version it
+  was copied from. `configured_by` names the value `preset`. An app that
+  re-pins copies the descriptions of `asset_types` and
+  `asset_type_datapoints` into its own template.
+
 ## 5.0.0 (2026-12-08)
 
 A breaking release for the table contract: two columns of 4.0.0 are removed.

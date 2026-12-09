@@ -378,7 +378,7 @@ data:
     #
     # Ids are generated (UUIDs) for asset types, connections and assets; a
     # name is a label. A datapoint_id is a short readable id that never
-    # changes. configured_by is board | agent | migration | discovery.
+    # changes. configured_by is board | agent | migration | discovery, and preset on a preset's own type.
     # ------------------------------------------------------------------
 
     # Class level. An asset type says what a kind of machine has. Types are flat: a type does not derive
@@ -387,7 +387,8 @@ data:
       description: >-
         The asset types - what a kind of machine has - keyed by asset_type_id. A type holds its whole datapoint
         list; it does not derive from another type. Written by the board's type forms (configured_by board) and the AI
-        assistant (configured_by agent). Gateways follow the table and never write it.
+        assistant (configured_by agent); a preset's own types, with fixed ids, by the app when it loads the preset
+        (configured_by preset), and by nothing else. Gateways follow the table and never write it.
       chunkTimeInterval: 1 month
       maintainLatestFlagFor: [asset_type_id]
       columns:
@@ -411,17 +412,23 @@ data:
         - id: preset
           name: Preset
           description: >-
-            Name of the preset the type came with; empty for a type users made. Preset types are not edited; users
-            derive their own types from them.
+            Name of a preset. On a preset's own type, loaded by the app with a fixed id (configured_by preset), the
+            preset it belongs to: such a type is not edited, users copy it. On a user's copy (configured_by board or
+            agent) the preset it was copied from; a newer version of the preset does not change the copy. Empty for a
+            type users made themselves.
           dataType: string
         - id: preset_version
           name: Preset Version
-          description: Version of that preset; empty for a type users made.
+          description: >-
+            Version of that preset: on a preset's own type the version loaded (a newer version replaces the type's
+            datapoints), on a copy the version it was copied from.
           dataType: string
         - id: configured_by
           name: Configured By
           description: >-
-            Who wrote the row - "board" for the board's forms, "agent" for the AI assistant.
+            Who wrote the row - "board" for the board's forms, "agent" for the AI assistant, "preset" (or another
+            label the app gives) for the app loading a preset's own type. A row with preset set that "board" or
+            "agent" wrote is a user's copy of the preset.
           dataType: string
         - id: deleted
           name: Deleted Flag
@@ -431,8 +438,9 @@ data:
     - tablename: asset_type_datapoints
       description: >-
         The datapoints of each asset type, keyed by (asset_type_id, datapoint_id).
-        Written by the board's type forms (configured_by board) and the AI assistant (configured_by agent). Gateways
-        follow the table and never write it.
+        Written by the board's type forms (configured_by board) and the AI assistant (configured_by agent); a
+        preset's own types by the app when it loads the preset (configured_by preset). Gateways follow the table and
+        never write it.
       chunkTimeInterval: 1 month
       maintainLatestFlagFor: [asset_type_id, datapoint_id]
       columns:
@@ -514,7 +522,8 @@ data:
         - id: configured_by
           name: Configured By
           description: >-
-            Who wrote the row - "board" for the board's forms, "agent" for the AI assistant.
+            Who wrote the row - "board" for the board's forms, "agent" for the AI assistant, "preset" (or another
+            label the app gives) for the app loading a preset's own type.
           dataType: string
         - id: deleted
           name: Deleted Flag
