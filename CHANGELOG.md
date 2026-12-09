@@ -20,6 +20,9 @@ their tags and commit messages only.
   start, all presets it ships (decided 2026-12-09). It is the one case in
   which a gateway writes `asset_types` and `asset_type_datapoints`; the core
   itself still writes neither.
+- `data-template.yml`: the description of `asset_instances` and of its
+  `connection_id` no longer speak of parts and of assets inside other
+  assets; 5.0.0 removed both and left these two texts behind.
 
 ## 5.0.0 (2026-12-08)
 

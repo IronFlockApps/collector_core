@@ -595,8 +595,8 @@ data:
 
     - tablename: asset_instances
       description: >-
-        The assets - the machines and their parts - keyed by asset_id. An asset is of an asset type or of none, sits
-        on a connection or on none (a machine that only groups its parts), and may be part of another asset. Written
+        The assets - the machines - keyed by asset_id. An asset is of an asset type or of none and sits on a
+        connection (or on none, and is then not collected); assets have no parents or children. Written
         by the board's asset forms (configured_by board) and the AI assistant (configured_by agent). A gateway
         writes a row only when it creates the asset (configured_by migration or discovery) and never changes it
         afterwards. The gateway of the asset's connection follows the row.
@@ -627,7 +627,7 @@ data:
           name: Connection ID
           description: >-
             The connection the asset is read through (connections.connection_id), and through it its gateway. Empty
-            for an asset that only groups its parts.
+            for an asset that is not collected.
           dataType: string
         - id: address_params
           name: Address Parameters
