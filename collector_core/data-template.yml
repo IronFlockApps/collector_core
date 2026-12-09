@@ -387,8 +387,9 @@ data:
       description: >-
         The asset types - what a kind of machine has - keyed by asset_type_id. A type holds its whole datapoint
         list; it does not derive from another type. Written by the board's type forms (configured_by board) and the AI
-        assistant (configured_by agent); a preset's own types, with fixed ids, by the app when it loads the preset
-        (configured_by preset), and by nothing else. Gateways follow the table and never write it.
+        assistant (configured_by agent); a preset's own types, with fixed ids, by the app on the gateway, which loads
+        the presets it ships at start (configured_by preset), and by nothing else. Apart from a preset's own rows a
+        gateway follows the table and never writes it.
       chunkTimeInterval: 1 month
       maintainLatestFlagFor: [asset_type_id]
       columns:
@@ -439,8 +440,8 @@ data:
       description: >-
         The datapoints of each asset type, keyed by (asset_type_id, datapoint_id).
         Written by the board's type forms (configured_by board) and the AI assistant (configured_by agent); a
-        preset's own types by the app when it loads the preset (configured_by preset). Gateways follow the table and
-        never write it.
+        preset's own types by the app on the gateway, which loads the presets it ships at start (configured_by
+        preset). Apart from a preset's own rows a gateway follows the table and never writes it.
       chunkTimeInterval: 1 month
       maintainLatestFlagFor: [asset_type_id, datapoint_id]
       columns:

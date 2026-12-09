@@ -55,7 +55,7 @@ its parts; an asset type says what a kind of machine has.
 |---|---|---|---|
 | `gateway_registry` | the gateway, about itself (the board writes only delete rows) | gateway_id | tsp, gateway_id, gateway_name, info (json), url (json), deleted |
 | `gateway_settings` | the board | gateway_id | tsp, gateway_id, store_data, buffer_size |
-| `asset_types` | the board and the AI assistant; a preset's own types (`configured_by: preset`) the app when it loads the preset | asset_type_id | tsp, asset_type_id, name, description, preset, preset_version, configured_by, deleted |
+| `asset_types` | the board and the AI assistant; a preset's own types (`configured_by: preset`) the app on the gateway at start | asset_type_id | tsp, asset_type_id, name, description, preset, preset_version, configured_by, deleted |
 | `asset_type_datapoints` | as `asset_types` | asset_type_id, datapoint_id | tsp, asset_type_id, datapoint_id, the datapoint columns, configured_by, deleted |
 | `connections` | the board and the AI assistant; the gateway once per row it creates | connection_id | tsp, connection_id, name, gateway_id, collect_interval, enabled, demo_mode, configured_by, deleted |
 | `asset_instances` | the board and the AI assistant; the gateway once per row it creates | asset_id | tsp, asset_id, name, asset_type_id, connection_id, address_params (json), description, enabled, configured_by, deleted |
@@ -82,9 +82,11 @@ nothing to the datapoint tables: what a protocol needs per datapoint beyond
   a type holds its whole datapoint list and does not derive from another
   type, and an asset does not contain other assets.
 - **Preset types.** A preset's own types have ids fixed by the preset and
-  carry `preset` and `preset_version`; the app loads them
-  (`configured_by: preset`, config_core's `write_preset_type`) and nothing
-  else changes them. A user's copy of one (`configured_by` board or agent)
+  carry `preset` and `preset_version`; the app on the gateway loads the
+  presets it ships at start (`configured_by: preset`, config_core's
+  `write_preset_type`), every gateway the same rows, and nothing else changes
+  them. A gateway on an older release does not roll a newer version back: the
+  loader ignores an older version. A user's copy of one (`configured_by` board or agent)
   records the preset and the version it was copied from in the same two
   columns, and a newer version of the preset does not change it. The core
   reads neither column: a type resolves the same way whatever its origin.

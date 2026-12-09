@@ -16,6 +16,10 @@ their tags and commit messages only.
   was copied from. `configured_by` names the value `preset`. An app that
   re-pins copies the descriptions of `asset_types` and
   `asset_type_datapoints` into its own template.
+- The same documents name who loads a preset: the app on the gateway, at
+  start, all presets it ships (decided 2026-12-09). It is the one case in
+  which a gateway writes `asset_types` and `asset_type_datapoints`; the core
+  itself still writes neither.
 
 ## 5.0.0 (2026-12-08)
 
