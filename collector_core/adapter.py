@@ -202,6 +202,10 @@ class ProtocolSession(ABC):
 
         The scalars are in engineering units: do not apply a raw-to-engineering
         ``scale`` to them in ``format_value``.
+
+        For an adapter that sets ``discovers_demo_connections`` it may raise
+        ``DatapointsChanged``, as ``read_values`` may: the core then
+        discovers the connection's assets again before the next demo cycle.
         """
         return {
             datapoint["datapoint_id"]: self.demo_signal.value(datapoint)
@@ -226,6 +230,66 @@ class ProtocolAdapter(ABC):
     # (the switches sit on the catalog rows), ``None`` for an app without
     # such switches: then no switch table is read.
     migration_switch_table = "datapoint_settings"
+
+    # Whether the core discovers the assets of a connection in demo mode too
+    # (see ``discover_datapoints``). False, the default and 5.0.0's
+    # behaviour: a demo connection has no device, so it is never discovered
+    # and its assets keep the list found last. True for an adapter that can
+    # say what a demo connection has without a device, such as the documents
+    # its demo mode replays: the core then discovers a demo connection as it
+    # discovers any other, again whenever its row changes (demo mode
+    # switched on or off included), after ``DatapointsChanged`` from
+    # ``demo_values`` and when a failed discovery is retried.
+    discovers_demo_connections = False
+
+    # The asset of a connection saved on the board (see ``board_asset``).
+    # ``None``, the default: the core adds no asset. A ``uuid.UUID`` turns it
+    # on; the asset's id is ``uuid5(board_asset_namespace, connection_id)``,
+    # so the namespace is the app's own and never changes once assets exist.
+    board_asset_namespace = None
+
+    # Which assets say that a connection saved on the board already has its
+    # asset. False, the default, for the default ``board_asset`` (every
+    # connection saved on the board is one asset): any asset that is or ever
+    # was on the connection, so a connection that got its asset another way
+    # (saved in two steps by an earlier board, written by a tool) gets no
+    # second one. True for an adapter whose ``board_asset`` answers only for
+    # the connections a form saved as an asset (a mark the form wrote): then
+    # only the asset with the derived id counts, and the asset is added also
+    # next to other assets that were put on the connection in the meantime,
+    # such as a further machine added while the gateway was offline. Set it
+    # only when ``board_asset`` returns ``None`` for every other connection.
+    board_asset_beside_others = False
+
+    # The word users know an asset of this app by ("machine", "master"), in
+    # the texts the core writes about assets. Its plural is made with -s.
+    asset_noun = "asset"
+
+    # Whether the core names a connection by its assets in what users see
+    # (toasts, error reports, log lines, the detail of a state). For an app
+    # whose users never see a connection, one connection per asset, where
+    # they rename the asset and the connection's own name is left behind:
+    # the core's texts then speak of the ``asset_noun`` and never of a
+    # connection. False, the default: a connection is named by its own
+    # ``name``.
+    label_connections_by_assets = False
+
+    def board_asset(self, connection):
+        """What the asset of a connection saved on the board is, or ``None``
+        for a connection that gets none. Asked only when
+        ``board_asset_namespace`` is set, for a live connection of this
+        gateway whose first row says ``configured_by: board`` and which has
+        not got its asset yet (``board_asset_beside_others`` says which
+        assets count); ``connection`` is its latest row.
+
+        Returns the asset's own columns, such as ``name`` and
+        ``asset_type_id``; an empty ``name`` means the connection's name.
+        The core sets ``asset_id``, ``connection_id``, ``configured_by:
+        discovery``, ``deleted: false`` and ``tsp``, and ``enabled: true``
+        unless the answer says otherwise. ``None`` writes nothing, and the
+        connection's next row asks again. May be a coroutine. The default:
+        every such connection gets an asset named like it."""
+        return {"name": (connection or {}).get("name")}
 
     @abstractmethod
     def create_session(self, connection) -> ProtocolSession:
@@ -271,8 +335,10 @@ class ProtocolAdapter(ABC):
 
         The core calls it when the asset starts to run on a connection, when
         the connection's row or the asset's ``address_params`` change, and
-        after a session raised ``DatapointsChanged``; never in demo mode and
-        never for a paused asset. The discoveries of one connection run one
+        after a session raised ``DatapointsChanged``; never for a paused
+        asset, and in demo mode only for an adapter that sets
+        ``discovers_demo_connections`` (the ``connection`` row then says
+        ``demo_mode: true``, and the adapter answers without a device). The discoveries of one connection run one
         after the other, outside the collection task, while the session may
         be open. An exception keeps the list found before; its text shows in
         ``asset_status.resolve_detail``, and the core tries again when the

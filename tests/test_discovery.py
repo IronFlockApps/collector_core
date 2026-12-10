@@ -2,8 +2,9 @@
 source of an asset's list.
 
 The core asks for them when an asset starts to run, when its connection row
-or its address parameters change and after ``DatapointsChanged``; not in demo
-mode and not for paused assets. A failed discovery keeps the list found
+or its address parameters change and after ``DatapointsChanged``; not for
+paused assets, and in demo mode only for an adapter that sets
+``discovers_demo_connections``. A failed discovery keeps the list found
 before and says why in ``resolve_detail``; a restart keeps the discovered
 rows until the first discovery has finished.
 """
@@ -243,10 +244,98 @@ async def test_no_discovery_in_demo_mode_or_for_paused_assets():
     await start(c)
     await until(lambda: fake.writes("measurements"))
     assert adapter.calls == []
-    await fake.deliver("asset_instances", asset("a2", tsp=iso(5), connection_id="c2"))
+    await fake.deliver("asset_instances", asset("a2", tsp=iso(5), connection_id="c2", enabled=True))
     await settle(c)
     await until(lambda: adapter.calls == [("c2", "a2")])
     await stop(c)
+
+
+class DemoDiscovering(Discovering):
+    """An adapter that says what a demo connection has without a device."""
+
+    discovers_demo_connections = True
+
+    async def discover_datapoints(self, connection, asset):
+        self.demo_flags = getattr(self, "demo_flags", [])
+        self.demo_flags.append(bool(connection.get("demo_mode")))
+        return await super().discover_datapoints(connection, asset)
+
+
+async def test_an_adapter_that_asks_for_it_discovers_demo_connections(fast_sleep):
+    fake = FakeIF(rows={
+        "connections": [connection("c1", demo_mode=True)],
+        "asset_instances": [asset("a1")],
+    })
+    adapter = DemoDiscovering({"a1": [rpm(), mode()]})
+    c = collector(fake, adapter)
+    await start(c)
+    # The asset has no row of its own: its list is what discovery found,
+    # and the demo loop produces values for it.
+    await until(lambda: fake.writes("measurements"))
+    await stop(c)
+    assert adapter.calls == [("c1", "a1")] and adapter.demo_flags == [True]
+    assert sorted(c.resolved["a1"]) == ["mode", "rpm"]
+    assert set(fake.writes("measurements")[0]["data"]) == {"mode", "rpm"}
+    assert adapter.reads == []                        # demo mode never reads the device
+
+
+async def test_switching_demo_mode_on_or_off_discovers_again():
+    fake = FakeIF(rows=_model())
+    adapter = DemoDiscovering({"a1": [rpm()]})
+    c = collector(fake, adapter)
+    await start(c)
+    await until(lambda: len(adapter.calls) == 1)
+    await fake.deliver("connections", connection("c1", tsp=iso(5), demo_mode=True))
+    await settle(c)
+    await until(lambda: len(adapter.calls) == 2)
+    await fake.deliver("connections", connection("c1", tsp=iso(6), demo_mode=False))
+    await settle(c)
+    await until(lambda: len(adapter.calls) == 3)
+    await stop(c)
+    assert adapter.demo_flags == [False, True, False]
+
+
+async def test_without_asking_switching_demo_mode_on_keeps_the_list_as_in_5_0():
+    fake = FakeIF(rows=_model())
+    adapter = Discovering({"a1": [rpm()]})
+    c = collector(fake, adapter)
+    await start(c)
+    await until(lambda: len(adapter.calls) == 1)
+    await fake.deliver("connections", connection("c1", tsp=iso(5), demo_mode=True))
+    await settle(c)
+    await until(lambda: len(fake.writes("measurements")) >= 1)
+    await stop(c)
+    assert adapter.calls == [("c1", "a1")]
+    assert sorted(c.resolved["a1"]) == ["rpm"]
+
+
+async def test_datapoints_changed_in_demo_mode_discovers_again_for_an_adapter_that_asks(fast_sleep):
+    class Changing(DemoDiscovering):
+        def create_session(self, connection):
+            session = super().create_session(connection)
+            adapter = self
+
+            def demo_values(datapoints):
+                if len(adapter.calls) == 1:
+                    adapter.found["a1"] = [rpm(), mode()]
+                    raise DatapointsChanged()
+                return {dp["datapoint_id"]: 1 for dp in datapoints}
+
+            session.demo_values = demo_values
+            return session
+
+    fake = FakeIF(rows={
+        "connections": [connection("c1", demo_mode=True)],
+        "asset_instances": [asset("a1")],
+    })
+    adapter = Changing({"a1": [rpm()]})
+    c = collector(fake, adapter)
+    await start(c)
+    await until(lambda: any(set(row["data"]) == {"rpm", "mode"}
+                            for row in fake.writes("measurements")))
+    await stop(c)
+    assert len(adapter.calls) == 2
+    assert "offline" not in fake.statuses("a1")
 
 
 async def test_address_parameters_and_the_connection_row_trigger_discovery_a_rename_does_not():

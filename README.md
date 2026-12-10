@@ -64,7 +64,7 @@ in the migration, at their start.
 
 ```
 # requirements.txt
-ironflock-collector-core @ git+https://github.com/IronFlockApps/collector_core.git@v5.0.0
+ironflock-collector-core @ git+https://github.com/IronFlockApps/collector_core.git@v5.1.0
 ```
 
 ```python
@@ -137,6 +137,69 @@ into the ids of migrated rows, so it is required when the adapter implements
 override `make_entry`, `discover_datapoints`, `migrate_asset`,
 `apply_settings` and `start_background`, and a session `demo_values` and
 `close`.
+
+An adapter that discovers (`discover_datapoints`) is not asked for a
+connection in demo mode, since there is no device. One that can answer
+without a device, from what its demo mode replays, sets
+`discovers_demo_connections = True` (since 5.1.0): the core then discovers
+demo connections too, and again whenever demo mode is switched on or off, so
+an asset gets the datapoints of its new source in the same save. See
+ARCHITECTURE.md, "Discovery".
+
+When a board form creates a machine by saving one `connections` row, the
+core can write the asset on it (since 5.1.0). The adapter sets
+`board_asset_namespace` to a `uuid.UUID` of its own, which never changes
+once assets exist. The asset's id is
+`board_asset_id(namespace, connection_id)`. `board_asset(connection)` says
+what the asset is, or `None` for a connection that gets none:
+
+```python
+import uuid
+
+class MyAdapter(ProtocolAdapter):
+    board_asset_namespace = uuid.UUID("…")   # the app's own, fixed forever
+    asset_noun = "machine"                   # in the texts about it
+    label_connections_by_assets = True       # toasts name the machine, not the connection
+
+    def board_asset(self, connection):       # optional; this is the default
+        return {"name": connection.get("name")}
+```
+
+The core writes the asset once, for a live connection of its gateway that
+the board created (`configured_by: board` on its first row) and that never
+had an asset. With `label_connections_by_assets` the toasts about a
+connection use the names of its assets, so a renamed machine shows under
+its new name, and no text of the core that users read speaks of a
+connection (it says `asset_noun` instead). See ARCHITECTURE.md, "The asset
+of a connection saved on the board" and "How users see a connection".
+
+One more switch, for an app in which a connection is also a thing users
+see and only some connections are saved as an asset (the Industrial
+Collector):
+
+```python
+class MyAdapter(ProtocolAdapter):
+    board_asset_namespace = uuid.UUID("…")
+    board_asset_beside_others = True         # only the asset with the derived id counts
+
+    def board_asset(self, connection):       # None for every connection no form marked
+        if connection.get("new_asset") is not True:
+            return None
+        return {"name": connection.get("name")}
+```
+
+- `board_asset_beside_others`: a marked connection gets its asset also when
+  another asset was put on it in the meantime (while the gateway was
+  offline), so the machine the user saved does not get lost. Only with a
+  `board_asset` that answers `None` for all other connections.
+
+The gateway adds the asset and nothing else: it writes no row of
+`connections`. A connection and its asset are two things users manage, and
+deleting or renaming one leaves the other as it is.
+
+A connection row that changes only the `name` does not restart the session
+or the discovery, whoever wrote it: a new label is no reason to open the
+device again. See ARCHITECTURE.md, "connections".
 
 ## Migrating from v3
 
@@ -228,7 +291,7 @@ There is no PyPI package: collector apps install the core straight from this Git
 repo and pin a tag (always pin a tag, not `@main`, for reproducible builds):
 
 ```
-ironflock-collector-core @ git+https://github.com/IronFlockApps/collector_core.git@v5.0.0
+ironflock-collector-core @ git+https://github.com/IronFlockApps/collector_core.git@v5.1.0
 ```
 
 So a release is a version bump committed on `main` plus a matching `vX.Y.Z` tag,
@@ -284,14 +347,14 @@ outages, and the outage report on recovery comes from it.
 5. Tag and push (tag == `pyproject.toml` version):
 
    ```bash
-   git tag v5.0.0
+   git tag v5.1.0
    git push origin main --tags
    ```
 
    `just release X.Y.Z` does steps 2, 4 and 5: it runs the tests, bumps the
    version, commits, tags and pushes, and only from a clean `main`.
 
-6. Re-pin each consuming app's `requirements.txt` to `@v5.0.0` (and bump its
+6. Re-pin each consuming app's `requirements.txt` to `@v5.1.0` (and bump its
    `ironflock` pin if this release raised the minimum), then redeploy.
 
 ### Re-pin the consuming apps
@@ -310,7 +373,7 @@ In one app, install the new tag and smoke-test in demo mode before rolling out:
 
 ```bash
 pip install --force-reinstall \
-  "ironflock-collector-core @ git+https://github.com/IronFlockApps/collector_core.git@v5.0.0"
+  "ironflock-collector-core @ git+https://github.com/IronFlockApps/collector_core.git@v5.1.0"
 ```
 
 ## LICENSE

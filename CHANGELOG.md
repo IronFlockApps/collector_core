@@ -4,7 +4,68 @@ Releases of `ironflock-collector-core`. A release is a `vX.Y.Z` tag of this
 repository; collector apps pin a tag. Versions before 4.0.0 are described by
 their tags and commit messages only.
 
-## Unreleased
+## 5.1.0 (2026-12-10)
+
+A minor release: an adapter that sets none of the new attributes behaves as
+on 5.0.0, apart from the two changes named under "Changed" (a renamed
+connection keeps its session, and the wording of one toast).
+
+### Added (a MINOR change: nothing changes for an adapter that does not use it)
+
+- `ProtocolAdapter.discovers_demo_connections` (class attribute, default
+  `False`). An adapter that sets it to `True` has its `discover_datapoints`
+  called for connections in demo mode too: when an asset starts to run,
+  when the connection row changes (so switching demo mode on or off
+  discovers again), after `DatapointsChanged` raised by `demo_values`, and
+  when a failed discovery is retried at the start of a demo session. The
+  adapter answers without a device, from what its demo mode replays. An
+  adapter that does not set it is never asked in demo mode, as in 5.0.0.
+  Needed by the MTConnect Collector, whose demo machines replay a bundled
+  Haas probe: without it a demo asset could get its DataItems only from
+  rows written for it (a type or its own rows).
+- The asset of a connection saved on the board (`collector_core/board_assets.py`).
+  An adapter that sets `board_asset_namespace` (a `uuid.UUID`) has the core
+  write, once, the asset of each live connection of its gateway whose first
+  row the board wrote and on which no asset has ever been: id
+  `uuid5(namespace, connection_id)` (`board_asset_id`, exported),
+  `configured_by: discovery`. `ProtocolAdapter.board_asset(connection)`
+  says what the asset is (its columns) or `None` for none; the default
+  names it like the connection. Triggered by the core's subscription to
+  `connections` and once at start (`Collector.follow_board_assets`, called
+  by `run` after the first reconcile pass). `asset_noun` words its texts.
+  Replaces the MTConnect Collector's `machine_asset.py` and the IO-Link
+  Collector's `master_asset.py`, with the same ids when they pass their
+  namespaces.
+- `ProtocolAdapter.label_connections_by_assets` (default `False`): log lines
+  and toasts name a connection by its live assets' names, so a renamed
+  machine is not shown under its old connection name, and the toasts read
+  `'Mill 7' is not responding.` / `… is back online.`.
+- `ProtocolAdapter.board_asset_beside_others` (default `False`: any asset
+  that is or ever was on a connection says it has its asset, as before).
+  `True`, for an adapter whose `board_asset` answers only for the
+  connections a form marked: only the asset with the derived id counts, so
+  the asset is added also next to an asset that was put on the connection
+  while the gateway was offline, and the machine the user saved is not
+  lost. Connections the assistant or the migration wrote still get none.
+
+### Changed
+
+- A `connections` row that differs from the row in force in its `name`
+  alone (next to `configured_by` and the platform's stamps) no longer
+  restarts the connection's session and no longer discovers its assets
+  again, whoever wrote it. The session's row takes the new name. A row
+  saved again without a change, and a rename with any other change,
+  restart the session as before.
+- Texts users read, with `label_connections_by_assets`: none speaks of a
+  connection any more. The start toast of a gateway with nothing to read
+  ("No machine configured yet — add a machine to start collecting."), the
+  two migration toasts, and the `asset_status.detail` of an asset whose
+  connection was deleted, that has no connection or that was deleted use
+  `asset_noun`. Without the switch every text is as it was.
+- The toast after an outage of the platform link begins "The link to the
+  platform is back —" in place of "Connection restored —", in every app.
+- `tests/fakes.py`: the fake platform stores a partial row of an entity
+  table as the platform does (columns left out keep their value).
 
 ### Changed (descriptions only, no code and no column)
 

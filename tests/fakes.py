@@ -6,6 +6,10 @@ backend does: the ``latest`` marker keeps the last row of every entity (by the
 table's key columns), then the predicates filter. ``deliver`` stores a row and
 calls the table's subscription handlers, like a row the board saves. A row a
 gateway writes to a table it subscribed to comes back the same way (``echo``).
+An entity table stores a partial row as the platform does: a column the row
+leaves out keeps the value of the entity's row before it, and the stored row
+is what a read returns and a subscription delivers (``written`` keeps the
+row as it was sent).
 Several collectors may share one ``FakeIF``, as the gateways of one project.
 """
 
@@ -65,8 +69,22 @@ class FakeIF:
 
     # ----------------------------------------------------------- the board
 
+    def _stored(self, table, row):
+        """``row`` as the platform stores it: with the columns it leaves out
+        carried over from the entity's row before it."""
+        keys = KEYS.get(table)
+        if not keys or not isinstance(row, dict):
+            return row
+        key = tuple(row.get(k) for k in keys)
+        for previous in reversed(self.rows.get(table, [])):
+            if tuple(previous.get(k) for k in keys) == key:
+                missing = {k: v for k, v in previous.items() if k not in row}
+                return {**missing, **row} if missing else row
+        return row
+
     async def deliver(self, table, row):
         """The board saves a row: stored, then the subscriptions fire."""
+        row = self._stored(table, row)
         self.rows.setdefault(table, []).append(row)
         await self._fire(table, row)
 
@@ -111,6 +129,7 @@ class FakeIF:
                 raise RuntimeError(f"write to {table} refused")
             self.rows_until_refused -= 1
         self.written.append((table, row))
+        row = self._stored(table, row)
         self.rows.setdefault(table, []).append(row)
         if self.echo:
             await self._fire(table, row)
@@ -185,6 +204,7 @@ async def start(c):
     await c._migrate_at_start()
     c._ready = True
     await c.reconcile()
+    await c.follow_board_assets()
     await settle(c)
 
 

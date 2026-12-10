@@ -35,6 +35,8 @@ from contextlib import aclosing
 from datetime import datetime, timezone
 from importlib import metadata
 
+import uuid
+
 from collector_core import migration, resolver
 from collector_core.adapter import (
     PLATFORM_COLUMNS,
@@ -42,6 +44,7 @@ from collector_core.adapter import (
     ProtocolAdapter,
     emit_error,
 )
+from collector_core.board_assets import BoardAssets
 from collector_core.errors import CollectorError
 from collector_core.resolver import is_deleted
 from collector_core.storable import storable
@@ -257,6 +260,24 @@ def _enabled(row):
     return row.get("enabled") is not False
 
 
+# The columns of a connection row that say nothing about how its device is
+# reached or read: its label and who stamped the row when.
+LABEL_COLUMNS = frozenset(("name", "configured_by", *PLATFORM_COLUMNS))
+
+
+def _only_renamed(previous, row):
+    """Whether ``row`` differs from ``previous``, the connection row in
+    force, in its ``name`` and in nothing a session or a discovery works
+    with. A row saved again without a change is not a rename: it restarts
+    the session, as every other newer row does."""
+    if _norm(previous.get("name")) == _norm(row.get("name")):
+        return False
+    return all(
+        _norm(previous.get(column)) == _norm(row.get(column))
+        for column in (set(previous) | set(row)) - LABEL_COLUMNS
+    )
+
+
 def _label(connection, connection_id=None):
     """A connection's name for log lines and toasts, its id without one."""
     return (connection or {}).get("name") or connection_id or (connection or {}).get("connection_id")
@@ -336,6 +357,14 @@ class Collector:
                     f"migration_switch_table is {table!r}; it is one of "
                     f"{', '.join(map(repr, migration.SWITCH_TABLES))} or None"
                 )
+        # The asset of a connection saved on the board (board_assets.py):
+        # on when the adapter sets board_asset_namespace.
+        namespace = getattr(adapter, "board_asset_namespace", None)
+        if namespace is not None and not isinstance(namespace, uuid.UUID):
+            raise ValueError(
+                f"board_asset_namespace is {namespace!r}; it is a uuid.UUID or None"
+            )
+        self.board_assets = BoardAssets(self, namespace) if namespace is not None else None
         # Optional reporting hook so an implementation can own the report_error
         # call. Signature: on_error(message, *, level, user_message, asset_name);
         # may be sync or async. When None (default) the core reports directly to
@@ -881,8 +910,61 @@ class Collector:
             row = args[0] if args else {}
             if self._apply_row(table, row):
                 self._request_reconcile()
+            if table == "connections" and self.board_assets is not None:
+                await self.board_assets.on_row(row)
 
         return handler
+
+    async def follow_board_assets(self):
+        """Add the assets of the connections saved on the board that the
+        core has read (board_assets.py), and from now on of every row of
+        ``connections`` the subscription delivers. Nothing unless the
+        adapter sets ``board_asset_namespace``. Called after the first
+        reconcile pass, so the assets on this gateway's connections are
+        known."""
+        if self.board_assets is not None:
+            await self.board_assets.start()
+
+    def _connection_label(self, connection_id, connection=None):
+        """A connection as users know it, for log lines and toasts: with
+        ``label_connections_by_assets`` the names of its live assets (users
+        rename the asset, the connection's own name stays behind), else its
+        own name; its id without either."""
+        connection_id = str(connection_id)
+        if connection is None:
+            connection = self.connections.get(connection_id)
+        if getattr(self.adapter, "label_connections_by_assets", False):
+            names = sorted(
+                str(asset.get("name")).strip()
+                for asset in list(self.asset_instances.values())
+                if str(asset.get("connection_id")) == connection_id
+                and not is_deleted(asset)
+                and asset.get("name") is not None
+                and str(asset.get("name")).strip()
+            )
+            if names:
+                return ", ".join(names)
+        return _label(connection, connection_id)
+
+    def _connection_message(self, label, state):
+        """The toast about a connection: 'The connection 'X' is …', or
+        with ``label_connections_by_assets`` the asset's own words."""
+        if getattr(self.adapter, "label_connections_by_assets", False):
+            return f"'{label}' is {state}."
+        return f"The connection '{label}' is {state}."
+
+    def _user_text(self, with_connections, by_assets):
+        """One of two wordings of a text users read: ``with_connections``
+        for an app whose users know connections, ``by_assets`` (a format
+        string with ``{noun}``, ``{nouns}`` and ``{a}``, the article) for
+        one whose users know only its assets
+        (``label_connections_by_assets``), where no text of the core speaks
+        of a connection."""
+        if not getattr(self.adapter, "label_connections_by_assets", False):
+            return with_connections
+        noun = str(getattr(self.adapter, "asset_noun", None) or "asset")
+        article = "an" if noun[:1].lower() in "aeiou" else "a"
+        return by_assets.format(noun=noun, nouns=noun + "s", a=article)
 
     def _on_own_connection(self, asset):
         connection = self.connections.get((asset or {}).get("connection_id"))
@@ -909,6 +991,14 @@ class Collector:
             return False
         if table == "connections":
             previous = self.connections.get(key)
+            if previous is not None and _only_renamed(previous, row):
+                # A rename is no reason to open the device again: the row
+                # object the session and the discoveries were started with
+                # stays in force and takes the new row's values, so neither
+                # the task (_sync_tasks) nor a discovery (_sync_discovery)
+                # sees a changed connection.
+                previous.update(row)
+                row = previous
             self.connections[key] = row
             concerns = self._is_own(row) or (previous is not None and self._is_own(previous))
         elif table == "asset_instances":
@@ -1180,9 +1270,15 @@ class Collector:
             f"{', '.join(names)}",
             level="info",
             user_message=(
-                "1 connection was carried over to the asset model."
+                self._user_text(
+                    "1 connection was carried over to the asset model.",
+                    "1 {noun} was carried over to the asset model.",
+                )
                 if count == 1
-                else f"{count} connections were carried over to the asset model."
+                else self._user_text(
+                    f"{count} connections were carried over to the asset model.",
+                    f"{count} {{nouns}} were carried over to the asset model.",
+                )
             ),
         )
 
@@ -1231,9 +1327,11 @@ class Collector:
         await self.report_exception(
             exc,
             level="warn",
-            fallback_user_message=(
+            fallback_user_message=self._user_text(
                 "The gateway could not carry over its connections from the previous "
-                "version yet; it keeps trying."
+                "version yet; it keeps trying.",
+                "The gateway could not carry over its {nouns} from the previous "
+                "version yet; it keeps trying.",
             ),
         )
 
@@ -1379,9 +1477,16 @@ class Collector:
         asset = self.asset_instances.get(asset_id)
         connection_id = (asset or {}).get("connection_id")
         if asset is not None and is_deleted(asset) and (not connection_id or connection_id in own):
-            await self._retire(asset_id, "The asset was deleted.")
+            await self._retire(
+                asset_id, self._user_text("The asset was deleted.", "The {noun} was deleted.")
+            )
         elif asset is not None and not is_deleted(asset) and not connection_id:
-            await self._retire(asset_id, "The asset has no connection.")
+            await self._retire(
+                asset_id,
+                self._user_text(
+                    "The asset has no connection.", "The {noun} has no address settings."
+                ),
+            )
         elif asset is not None and connection_id in own:
             return  # its datapoint rows are still being read
         else:
@@ -1513,11 +1618,16 @@ class Collector:
             return self._discovered.get(asset_id, [])
         return resolver.restore_discovered((self.resolved.get(asset_id) or {}).values())
 
+    def _discovers_demo(self):
+        """Whether the adapter discovers connections in demo mode too
+        (``ProtocolAdapter.discovers_demo_connections``)."""
+        return getattr(self.adapter, "discovers_demo_connections", False) is True
+
     def _discovery_target(self, asset_id):
         """``(connection, asset)`` rows for discovering an asset now, or None
-        when it is not running on a connection of this gateway, the
-        connection is in demo mode (there is no device) or either is
-        paused."""
+        when it is not running on a connection of this gateway, either is
+        paused, or the connection is in demo mode (there is no device) and
+        the adapter does not discover demo connections."""
         if not self._owns(asset_id):
             return None
         asset = self.asset_instances[asset_id]
@@ -1525,7 +1635,7 @@ class Collector:
         if (
             is_deleted(connection)
             or not _enabled(connection)
-            or connection.get("demo_mode")
+            or (connection.get("demo_mode") and not self._discovers_demo())
             or not _enabled(asset)
         ):
             return None
@@ -1662,7 +1772,15 @@ class Collector:
 
     async def _sync_status(self, asset_id, asset, connection):
         if is_deleted(connection):
-            await self._set_status(asset_id, "offline", "The connection was deleted.")
+            await self._set_status(
+                asset_id,
+                "offline",
+                self._user_text(
+                    "The connection was deleted.",
+                    "The address settings of this {noun} were deleted. "
+                    "Delete the {noun} and add it again.",
+                ),
+            )
         elif not _enabled(connection) or not _enabled(asset):
             await self._set_status(asset_id, "paused")
         else:
@@ -1757,12 +1875,12 @@ class Collector:
                 wanted[connection_id] = connection
         for connection_id in list(self.connection_tasks):
             if connection_id not in wanted:
-                print(f"Connection {_label(own.get(connection_id), connection_id)} stopped")
+                print(f"Connection {self._connection_label(connection_id, own.get(connection_id))} stopped")
                 self.stop_connection_task(connection_id)
         for connection_id, connection in wanted.items():
             task = self.connection_tasks.get(connection_id)
             if task is None or task.done() or self._task_rows.get(connection_id) is not connection:
-                print(f"Connection {_label(connection, connection_id)} started")
+                print(f"Connection {self._connection_label(connection_id, connection)} started")
                 self.start_connection_task(connection_id, connection)
 
     def stop_connection_task(self, connection_id, restart=False):
@@ -1817,17 +1935,18 @@ class Collector:
         and without the offline status, after the connection's assets were
         discovered again.
 
-        Every session start (demo mode aside) also discovers again the
-        assets whose last discovery failed, in the background."""
-        label = _label(connection, connection_id)
+        Every session start (demo mode aside, unless the adapter discovers
+        demo connections) also discovers again the assets whose last
+        discovery failed, in the background."""
         interval = _collect_interval(connection)
         provider = self._assets_provider(connection_id)
         demo = bool(connection.get("demo_mode"))
+        discovers = not demo or self._discovers_demo()
         rediscover = False
         while True:
             backoff = interval
             session = None
-            if not demo:
+            if discovers:
                 if rediscover:
                     rediscover = False
                     await self._rediscover(connection_id)
@@ -1850,15 +1969,15 @@ class Collector:
                     async with aclosing(stream):
                         async for batch in stream:
                             await self._publish(connection_id, batch)
-                    print(f"connection {label}: stream ended, restarting")
+                    print(f"connection {self._connection_label(connection_id, connection)}: stream ended, restarting")
             except asyncio.CancelledError:
                 raise
             except DatapointsChanged:
-                print(f"connection {label}: datapoints changed, opening a new session")
+                print(f"connection {self._connection_label(connection_id, connection)}: datapoints changed, opening a new session")
                 backoff = 0
                 rediscover = True
             except Exception as e:
-                print(f"connection {label} error: {e}")
+                print(f"connection {self._connection_label(connection_id, connection)} error: {e}")
                 try:
                     await self._connection_failed(connection_id, e)
                 except Exception as status_error:
@@ -1870,7 +1989,7 @@ class Collector:
                     except asyncio.CancelledError:
                         raise
                     except Exception as e:
-                        print(f"connection {label}: closing the session failed: {e}")
+                        print(f"connection {self._connection_label(connection_id, connection)}: closing the session failed: {e}")
             await asyncio.sleep(backoff)
 
     async def _publish(self, connection_id, batch):
@@ -1958,11 +2077,11 @@ class Collector:
         if connection_id in self._connections_down:
             return
         self._connections_down.add(connection_id)
-        label = _label(self.connections.get(connection_id), connection_id)
+        label = self._connection_label(connection_id)
         await self.report_exception(
             exc,
             asset_name=label,
-            fallback_user_message=f"The connection '{label}' is not responding.",
+            fallback_user_message=self._connection_message(label, "not responding"),
         )
 
     async def _mark_online(self, connection_id, asset_id):
@@ -1973,12 +2092,12 @@ class Collector:
         changed = await self._set_status(asset_id, "online")
         if connection_id in self._connections_down:
             self._connections_down.discard(connection_id)
-            label = _label(self.connections.get(connection_id), connection_id)
+            label = self._connection_label(connection_id)
             await self.report_error(
                 "recovered; data is flowing again",
                 level="info",
                 asset_name=label,
-                user_message=f"The connection '{label}' is back online.",
+                user_message=self._connection_message(label, "back online"),
             )
         if asset_id in self._offline_by_asset:
             self._offline_by_asset.discard(asset_id)
@@ -2125,15 +2244,18 @@ class Collector:
                         f"{dropped} oldest row(s) dropped on buffer overflow",
                         level="warn",
                         user_message=(
-                            f"Connection restored — {n} buffered readings were "
-                            f"delivered, but {dropped} were lost while offline."
+                            f"The link to the platform is back — {n} buffered readings "
+                            f"were delivered, but {dropped} were lost while offline."
                         ),
                     )
                 else:
                     await self.report_error(
                         f"link restored; delivered {n} buffered row(s)",
                         level="info",
-                        user_message="Connection restored — all buffered readings were delivered.",
+                        user_message=(
+                            "The link to the platform is back — all buffered readings "
+                            "were delivered."
+                        ),
                     )
 
     # ------------------------------------------------------- transform refresh
@@ -2360,15 +2482,26 @@ class Collector:
             await self.reconcile()
             if self._dirty:
                 self._request_reconcile()
+            # The assets of connections saved on the board while the gateway
+            # was offline; later ones follow the subscription.
+            await self.follow_board_assets()
             if not self._migration_pending() and not any(
                 self._is_own(row) and not is_deleted(row) for row in self.connections.values()
             ):
-                print("No connections found for this gateway. Please add a connection and an asset first.")
+                print(
+                    self._user_text(
+                        "No connections found for this gateway. Please add a connection "
+                        "and an asset first.",
+                        "No {noun} found for this gateway. Please add {a} {noun} first.",
+                    )
+                )
                 await self.report_error(
                     "no connections found for this gateway",
                     level="info",
-                    user_message=(
-                        "No connections configured yet — add a connection and an asset to start collecting."
+                    user_message=self._user_text(
+                        "No connections configured yet — add a connection and an asset "
+                        "to start collecting.",
+                        "No {noun} configured yet — add {a} {noun} to start collecting.",
                     ),
                 )
 

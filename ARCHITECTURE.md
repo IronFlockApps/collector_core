@@ -99,11 +99,103 @@ nothing to the datapoint tables: what a protocol needs per datapoint beyond
   gateway and has no resolved list and no state.
 - **Rows a gateway writes into the users' tables.** Only when it creates a
   connection, an asset or a migrated asset's datapoint rows: from the old
-  tables at its first start on 4.0 (`configured_by: migration`) or for a
-  device it found (`configured_by: discovery`). It never changes such a row
-  afterwards. The core writes the rows of the migration (see
-  [Migration from the tables of v3](#migration-from-the-tables-of-v3)); the
-  rows for a device an adapter found are the adapter's to write.
+  tables at its first start on 4.0 (`configured_by: migration`), for a
+  device it found (`configured_by: discovery`), or the asset of a
+  connection saved on the board (`configured_by: discovery`, see
+  [The asset of a connection saved on the board](#the-asset-of-a-connection-saved-on-the-board)).
+  It never changes such a row afterwards. The core writes the rows of the
+  migration (see
+  [Migration from the tables of v3](#migration-from-the-tables-of-v3)) and
+  the asset of a board-saved connection; the rows for a device an adapter
+  found are the adapter's to write. A gateway never writes a row of
+  `connections` after that, also not for the connection it added an asset
+  to: a connection and its asset are two things users manage, and deleting
+  or renaming one leaves the other as it is (decided 2026-12-10).
+
+### The asset of a connection saved on the board
+
+A board form saves what the user enters in one row; the gateway writes what
+else belongs to it. When users create a machine with one form that saves a
+`connections` row, the asset on it is written by the gateway of that
+connection (since 5.1.0, opt-in, `collector_core/board_assets.py`):
+
+- **On** when the adapter sets `board_asset_namespace` to a `uuid.UUID`;
+  off (`None`, the default) the core adds no asset.
+- **Which connections:** a live connection of this gateway whose first row
+  says `configured_by: board` and which has not got its asset yet. A
+  connection the assistant (`agent`) or the migration wrote is left alone,
+  also while its asset row is still on the way, and whatever the adapter
+  sets. The connection's rows (its history) decide, not the event, so a
+  delete still on its way wins.
+- **Which assets say it has its asset** depends on what a connection saved
+  on the board means in the app (`board_asset_beside_others`):
+  - `False`, the default, for the default `board_asset`: every connection
+    saved on the board is one asset. Then any asset that is or ever was on
+    the connection is its asset: no row of `asset_instances`, deleted ones
+    included, names it, and none has the derived id. A connection that got
+    its asset another way (saved in two steps by an earlier board, written
+    by a tool) gets no second one. The MTConnect and IO-Link Collectors.
+  - `True`, for an adapter whose `board_asset` answers only for the
+    connections a form saved as an asset (a mark the form wrote) and
+    `None` for all others: only the asset with the derived id counts,
+    whether it exists or ever existed (deleted, or moved to another
+    connection). The asset is then added also next to other assets on the
+    connection. Why: such an app has other ways to put an asset on a
+    connection (the Industrial Collector's "New asset" on a connection's
+    page), and one of them used while the gateway was offline must not take
+    the place of the machine the user saved, which would vanish. The mark
+    is the user's statement; another asset on the connection says nothing
+    about it. Set it only with a `board_asset` that answers `None` for
+    every other connection: with the default hook it would add a second
+    asset to every board connection that got its asset another way.
+- **The adapter decides** per connection with `board_asset(connection)`
+  (its latest row): the asset's columns (`name`, `asset_type_id`,
+  `enabled`, `address_params`, …), or `None` for a connection that gets
+  none, such as a bus shared by several machines. The default answers
+  `{"name": connection name}`. An empty name is the connection's name.
+- **The row:** `asset_id` = `uuid5(board_asset_namespace, connection_id)`
+  (`board_asset_id`), so a second pass, a restart or another process writes
+  the same row; `connection_id`; `configured_by: discovery`; `deleted:
+  false`; `enabled: true` and `asset_type_id: ""` unless the answer says
+  otherwise. Written once and never again; the core serves it at once.
+- **When:** for every row of `connections` the core's subscription
+  delivers, and once at start, after the first reconcile pass, for the
+  connections read (saved while the gateway was offline). Nothing polls. A
+  connection answered `None` is asked again with its next row.
+- **Failures:** a failed read or write is reported once per connection and
+  tried again with the connection's next row or at the next start. A name
+  another live asset has is kept, and users are told.
+- The texts name the asset with the adapter's `asset_noun` ("machine",
+  "master"; default "asset").
+
+### How users see a connection
+
+Log lines and the toasts about a connection (`… is not responding`, `… is
+back online`) name it by its `name`. An app whose users never see a
+connection, one connection per asset, where users rename the asset and the
+connection's name stays behind, sets `label_connections_by_assets = True`:
+the core then names a connection by the names of its live assets, read at
+the moment of the text, and words the toasts like an asset's (`'Mill 7' is
+not responding.`). No text of the core that users read then speaks of a
+connection; each has a second wording with the adapter's `asset_noun`
+(plural with -s):
+
+| Where | Users know connections | `label_connections_by_assets` |
+| --- | --- | --- |
+| toast of a gateway with nothing to read, at start | No connections configured yet — add a connection and an asset to start collecting. | No machine configured yet — add a machine to start collecting. |
+| toast after the migration | 2 connections were carried over to the asset model. | 2 machines were carried over to the asset model. |
+| toast while the migration fails | The gateway could not carry over its connections from the previous version yet; it keeps trying. | … its machines … |
+| `asset_status.detail`, connection deleted | The connection was deleted. | The address settings of this machine were deleted. Delete the machine and add it again. |
+| last `asset_status.detail`, asset without a connection | The asset has no connection. | The machine has no address settings. |
+| last `asset_status.detail`, asset deleted | The asset was deleted. | The machine was deleted. |
+
+The toast after an outage of the platform link reads "The link to the
+platform is back — all buffered readings were delivered." in every app (it
+used to begin "Connection restored", which is not about a connection of
+the app).
+
+In such an app the connection's own name is left behind; the gateway does
+not write it, as it writes no row of `connections`.
 - **Retention.** The tables users write have no `dropAfter`.
   `resolved_datapoints` and `asset_status` drop rows after 3 months, and the
   gateway rewrites the latest rows it owns before they age out.
@@ -166,7 +258,15 @@ Written by the board's forms and the AI assistant; the gateway named in
   keep their resolved rows until they are deleted or moved.
 - A newer row of a running connection restarts its task: the new session is
   created once the old one is closed (up to `TASK_STOP_TIMEOUT`, 10 s), so a
-  device that takes one client is never opened twice.
+  device that takes one client is never opened twice. Not for a rename: a
+  row that differs from the row in force in its `name` alone (next to
+  `configured_by` and the platform's stamps) keeps the session and starts
+  no discovery, whoever wrote it. A new label on the board is no reason to
+  open the device again and lose readings meanwhile: the row object the
+  session and the discoveries were started with stays in force and takes
+  the new values, so the session's row shows the new name. A row saved
+  again without a change, and a rename together with any other change,
+  restart the session as before.
 
 ### asset_instances
 
@@ -288,11 +388,24 @@ asked and costs nothing.
 
 - **When.** When an asset starts to run on a connection of this gateway
   (first seen, resumed, moved here, its connection resumed or out of demo
-  mode), when its connection row changes (which restarts the session), when
+  mode), when its connection row changes (which restarts the session; a
+  rename alone does neither), when
   its `address_params` change, and when a session raises
-  `DatapointsChanged`. Not for a connection in demo mode (there is no
-  device) and not for a paused asset; their last discovered list stays in
-  use. A rename or another change of the asset row does not discover again.
+  `DatapointsChanged`. Not for a paused asset, and not for a connection in
+  demo mode (there is no device) unless the adapter asks for it (next
+  item); their last discovered list stays in use. A rename or another change
+  of the asset row does not discover again.
+- **Demo connections, when the adapter asks.** An adapter that can say what
+  a demo connection has without a device (the documents its demo mode
+  replays) sets the class attribute `discovers_demo_connections = True`.
+  The core then discovers the assets of a demo connection as it discovers
+  any other: when they start to run, when the connection row changes
+  (switching demo mode on or off included, so an asset gets the list of its
+  new source in the same pass), after `DatapointsChanged` raised by
+  `demo_values`, and when a failed discovery is retried at the start of a
+  demo session. The adapter tells demo from real by the connection row's
+  `demo_mode`. The default is `False`, which keeps 5.0.0's behaviour for
+  every adapter that does not set it (added in 5.1.0).
 - **Outside the reconcile pass.** Each discovery is a background task. The
   discoveries of one connection run one after the other, but next to the
   connection's session. When one ends, the core applies the configuration
@@ -680,6 +793,12 @@ collector = Collector(device_name=DEVICE_NAME, device_key=DEVICE_KEY,
 | `make_entry(asset, datapoint, raw)` | overridable | Build the full measurements entry, `{name, units, value}` by default (`units` from the row's `unit`, `name` falls back to the `datapoint_id`); the hook for per-reading quality/timestamps and live metadata |
 | `discover_datapoints(connection, asset)` | overridable, async | Return the datapoints a device describes (an MTConnect probe, a BACnet object list, an IODD) as dicts with the contract's column names (`datapoint_id`, `name`, `unit`, `address`, `protocol`, ...); a literal brace in a text the core fills is written `{{` or `}}`. Default: `[]`, and the core never calls an adapter that does not override it. See [Discovery](#discovery) |
 | `migrate_asset(old_asset)` | overridable | Say what one row of v3's `assets` becomes: `{"connection": {the app's connection columns}, "datapoints": [...]}`, or None for "not this one". Default: None for every asset, and the core never reads the old tables of an adapter that does not override it. See [Migration from the tables of v3](#migration-from-the-tables-of-v3) |
+| `discovers_demo_connections` | class attribute | `True` makes the core discover a connection in demo mode too (the adapter answers without a device), and again when demo mode is switched on or off; `False` (default) never discovers a demo connection. See [Discovery](#discovery). Since 5.1.0 |
+| `board_asset_namespace` | class attribute | A `uuid.UUID` turns on the asset of a connection saved on the board; `None` (default) leaves it off. Never changes once assets exist. See [The asset of a connection saved on the board](#the-asset-of-a-connection-saved-on-the-board). Since 5.1.0 |
+| `board_asset(connection)` | overridable, may be async | The asset of that board-saved connection: its columns (`name`, `asset_type_id`, …) or `None` for none. Default `{"name": connection name}` |
+| `board_asset_beside_others` | class attribute | `False` (default): any asset that is or ever was on a connection says it has its asset. `True`, only with a `board_asset` that answers `None` for every connection no form marked: only the asset with the derived id counts, so the asset is added also next to others. Since 5.1.0 |
+| `asset_noun` | class attribute | What users call an asset of this app, in the core's texts. Default `"asset"`; its plural is made with -s. Since 5.1.0 |
+| `label_connections_by_assets` | class attribute | `True` names a connection by its live assets' names in log lines and toasts, and no text users read speaks of a connection; `False` (default) names it by its own `name`. See [How users see a connection](#how-users-see-a-connection). Since 5.1.0 |
 | `migration_switch_table` | class attribute | The old table with the users' switches per datapoint: `"datapoint_settings"` (default), `"datapoints"` for an app on v2's layout, `None` for an app without them |
 | `apply_settings(settings_row)` | overridable | Consume this gateway's `gateway_settings` row (`{}` without one); called before the connections start and on every newer row |
 | `start_background(collector)` | overridable | Spawn protocol background work (network discovery that writes a connection and an asset for a device it found) |
@@ -753,7 +872,10 @@ values from their `demo_value` / `demo_variance`:
 
 The demo columns come through the asset's resolved list: from its type,
 from discovery, or from its own rows in `asset_datapoints`, which override
-them. So several assets of one type on a demo connection all produce every
+them. Discovery takes part in demo mode only for an adapter that sets
+`discovers_demo_connections` (see [Discovery](#discovery)); for every other
+adapter the list of a demo connection's asset is its type's and its own rows,
+plus what was discovered before demo mode was switched on. So several assets of one type on a demo connection all produce every
 datapoint of the type, each with the type's demo columns unless its own row
 says otherwise.
 

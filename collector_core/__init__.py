@@ -10,6 +10,7 @@ from collector_core.adapter import (
     ProtocolAdapter,
     ProtocolSession,
 )
+from collector_core.board_assets import board_asset_id
 from collector_core.collector import Collector
 from collector_core.demo import DemoSignal
 from collector_core.errors import (
@@ -45,6 +46,9 @@ __all__ = [
     "migrated_connection_id",
     "migrated_asset_id",
     "MIGRATION_NAMESPACE",
+    # The id of the asset the gateway adds to a connection saved on the
+    # board (namespace, connection_id); see ProtocolAdapter.board_asset.
+    "board_asset_id",
     # Error hierarchy — adapters raise these; the core reports them.
     "CollectorError",
     "ConfigurationError",
