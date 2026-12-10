@@ -4,6 +4,51 @@ Releases of `ironflock-collector-core`. A release is a `vX.Y.Z` tag of this
 repository; collector apps pin a tag. Versions before 4.0.0 are described by
 their tags and commit messages only.
 
+## 5.2.0 (2026-12-10)
+
+A MINOR change: address parameters can be written as users type them, and
+an app can have every gateway refresh its transforms after rows of other
+gateways. An asset whose `address_params` is a JSON object, or empty,
+resolves exactly as on 5.1.0, and an app that does not pass the new
+argument refreshes as on 5.1.0.
+
+### Added
+
+- `parse_address_params(value)`, `format_address_params(params)` and
+  `AddressParamsError` (in `collector_core.resolver`, exported). An asset's
+  `address_params` is read from either form: text such as `db=11, unit=3`
+  (pairs separated by commas, semicolons or line breaks; a value in quotes
+  is kept as it is; a number without a leading zero is a number; names in
+  lower case) or a JSON object, as before. `format_address_params` writes
+  a dict back as that text. config_core mirrors the rule, so the board, the
+  config tools and the gateway read the same text the same way. Needed by
+  the Industrial Collector, whose board took a JSON object that users had
+  to type with braces and quotes.
+
+- `Collector(refresh_for_other_gateways=False)`. With `True`, a newer row
+  of `connections`, `asset_instances` or `asset_datapoints` that concerns
+  another gateway also refreshes the transforms mapped to its table (the
+  row is kept or dropped as before, and nothing is reconciled for it). A
+  board that lists every gateway's connections or assets then shows a
+  save for an offline gateway at once while any gateway of the app is
+  online, instead of at the transform's schedule tick. Off by default, so
+  an app that does not pass it refreshes as on 5.1.0. Needed by the
+  Industrial Collector, whose connections table reads a transform.
+
+### Changed
+
+- `resolver.address_params(asset)` reads the text form and raises
+  `AddressParamsError` (a `ResolveError` and a `ValueError`) for a value
+  that is neither form, where it returned `{}`. Inside the core: `resolve`
+  catches it; a list whose addresses need a placeholder fails with "The
+  address parameters cannot be read: ..." (the previous list stays in use,
+  as for any placeholder without a value), and a list without placeholders
+  is collected with that sentence in `resolve_detail`. Discovery takes such
+  an asset's parameters as none. An adapter that calls `address_params`
+  itself and wants the old answer catches `AddressParamsError`. Text that
+  earlier versions took as no parameters (`db=11`) now fills the
+  placeholders, which is the intent of whoever wrote it.
+
 ## 5.1.0 (2026-12-10)
 
 A minor release: an adapter that sets none of the new attributes behaves as

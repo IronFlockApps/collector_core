@@ -368,10 +368,18 @@ on an asset with `address_params` `{"db": 11}` and to `DB12.DBW0` on one with
   the top-level text values of `protocol` (`{"slave_id": "{unit}"}`), and
   nowhere else. So a placeholder may come from the type, from discovery or
   from the asset's own row.
-- `address_params` is a JSON object of text and number values (an object or
-  JSON text). A whole number renders without a decimal point (`11`, not
-  `11.0`). There are no built-in parameters, and a parameter no address uses
-  is ignored.
+- `address_params` is either the text users type, `db=11, unit=3` (pairs
+  separated by commas, semicolons or line breaks; a quoted value is kept as
+  it is; a number without a leading zero is a number; names in lower case),
+  or a JSON object of text and number values (an object or JSON text).
+  `parse_address_params` reads both and is the one reader;
+  `format_address_params` writes the text. A whole number renders without a
+  decimal point (`11`, not `11.0`). There are no built-in parameters, and a
+  parameter no address uses is ignored.
+- Parameters that cannot be read (`AddressParamsError`) are taken as none:
+  a list that needs a placeholder from them fails with "The address
+  parameters cannot be read: ...", and a list without placeholders is
+  collected with that sentence in `resolve_detail`.
 - A placeholder without a value, an invalid name, a single brace or a value
   that is neither text nor a number makes the asset's list impossible to
   build: the last list stays in use and `resolve_detail` names the datapoint
@@ -1018,6 +1026,14 @@ The core requests a refresh of a table's transforms:
   the row it replaces is on this gateway; `asset_datapoints` of an asset it
   serves; every `asset_types` and `asset_type_datapoints` row): the container
   that follows a board-written table refreshes once it applied the change.
+- with `refresh_for_other_gateways=True`, after every newer row of
+  `connections`, `asset_instances` and `asset_datapoints` it receives, also
+  of another gateway (kept as before; an `asset_datapoints` row of an asset
+  it does not serve is not kept and refreshes all the same). A board that
+  lists every gateway's connections or assets then shows a save for a
+  gateway that is offline as soon as one gateway of the app is online. Each
+  online gateway refreshes once per such row; a refresh that meets another
+  gateway's (`URI_REFRESH_IN_PROGRESS`) is retried once.
 
 With `store_data` false no data rows are written, so only the registration
 and the applied rows refresh. An adapter that writes a table of its own (the

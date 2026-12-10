@@ -228,10 +228,137 @@ def restore_discovered(resolved_rows):
 # ----------------------------------------------------- address parameters
 
 
+# The text form of address parameters: "name=value" pairs separated by
+# commas, semicolons or line breaks.
+_PARAM_SEPARATORS = ",;\r\n"
+# A number in the text form; a value with a leading zero (007) stays text, so
+# it is filled into an address exactly as typed.
+_NUMBER = re.compile(r"[+-]?(0|[1-9][0-9]*)(\.[0-9]+)?")
+
+
+class AddressParamsError(ResolveError, ValueError):
+    """Address parameters that cannot be read; the message says why, in
+    words for users and agents."""
+
+
+def _param_value(text):
+    """A value of the text form: quotes keep the text inside them as it is;
+    a number is a number; anything else is text."""
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        return text[1:-1]
+    if _NUMBER.fullmatch(text):
+        return float(text) if "." in text else int(text)
+    return text
+
+
+def _split_pairs(text):
+    """The pairs of the text form. A value that starts with a quote runs to
+    the closing quote, separators included."""
+    pairs, current, quote, in_value = [], "", None, False
+    for char in text:
+        if quote:
+            current += char
+            if char == quote:
+                quote = None
+            continue
+        if char in _PARAM_SEPARATORS:
+            pairs.append(current)
+            current, in_value = "", False
+            continue
+        if in_value and char in "\"'" and not current.split("=", 1)[1].strip():
+            quote = char
+        if char == "=":
+            in_value = True
+        current += char
+    if quote:
+        raise AddressParamsError(f"a quote in '{current.strip()}' is not closed")
+    pairs.append(current)
+    return [pair.strip() for pair in pairs if pair.strip()]
+
+
+def parse_address_params(value):
+    """An asset's address parameters as a dict, from either way they are
+    written:
+
+    - text, as users type it: ``db=11, unit=3`` (pairs separated by commas,
+      semicolons or line breaks; spaces around ``=`` are ignored; a value in
+      quotes is taken as it is, so it may hold a comma or a semicolon; a name
+      is taken in lower case, as placeholders are); a number without a
+      leading zero is a number, every other value is text;
+    - a JSON object, as earlier versions wrote it: ``{"db": 11}``, given as
+      an object or as its JSON text.
+
+    Empty (None, blank text, ``{}``) is ``{}``. Raises
+    :class:`AddressParamsError` for text that is neither, with what is
+    wrong; the names and values of a JSON object are checked where a
+    placeholder uses them, as they always were.
+    Every reader of ``address_params`` (the resolver, discovery, the
+    adapters, config_core's tools, which mirror this rule) goes through it,
+    so the two forms mean the same everywhere."""
+    if value is None:
+        return {}
+    if isinstance(value, dict):
+        parsed = {str(key): item for key, item in value.items()}
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return {}
+        if text.startswith("{"):
+            parsed = json_object(text)
+            if parsed is None:
+                raise AddressParamsError(
+                    "the address parameters start with { but are no JSON object; "
+                    "write them as name=value pairs, e.g. db=11, unit=3")
+        else:
+            parsed = {}
+            for pair in _split_pairs(text):
+                name, equals, text_value = pair.partition("=")
+                name, text_value = name.strip().lower(), text_value.strip()
+                if not equals or not name:
+                    raise AddressParamsError(
+                        f"'{pair}' is not a name=value pair; write the address "
+                        "parameters as db=11, unit=3")
+                if not text_value:
+                    raise AddressParamsError(f"the address parameter '{name}' has no value")
+                if not _PARAM_NAME.fullmatch(name):
+                    raise AddressParamsError(
+                        f"'{name}' is no valid address parameter name: letters, digits "
+                        "and underscores")
+                if name in parsed:
+                    raise AddressParamsError(f"the address parameter '{name}' is given twice")
+                parsed[name] = _param_value(text_value)
+    else:
+        raise AddressParamsError(
+            "the address parameters are neither text such as db=11, unit=3 nor a JSON object")
+    # The names and values of a JSON object are checked where a placeholder
+    # uses them (fill_placeholders), as before the text form existed.
+    return parsed
+
+
+def format_address_params(params):
+    """Address parameters as users write them: ``db=11, unit=3``; a value
+    that would not read back as it is (a comma, a quote, a leading or
+    trailing space, text that looks like a number) is put in quotes."""
+    parts = []
+    for name, item in (params or {}).items():
+        if isinstance(item, float) and item.is_integer():
+            text = str(int(item))
+        else:
+            text = str(item)
+        if isinstance(item, str) and (
+                text != text.strip() or not text or _NUMBER.fullmatch(text)
+                or any(c in text for c in ",;\r\n\"'")):
+            quote = "'" if '"' in text else '"'
+            text = f"{quote}{text}{quote}"
+        parts.append(f"{name}={text}")
+    return ", ".join(parts)
+
+
 def address_params(asset):
-    """The asset's ``address_params`` as a dict (``{}`` when it has none or
-    it is not a JSON object)."""
-    return json_object(asset.get("address_params")) or {}
+    """The asset's ``address_params`` as a dict: ``{}`` when it has none.
+    Raises :class:`AddressParamsError` when they cannot be read
+    (:func:`parse_address_params`)."""
+    return parse_address_params(asset.get("address_params"))
 
 
 def _render(name, value):
@@ -326,7 +453,13 @@ def resolve(asset, own_rows, types=None, type_datapoints=None, discovered=None):
             for datapoint_id, row in (own_rows or {}).items()
             if not _empty(datapoint_id) and not is_deleted(row)
         }
-        params = address_params(asset)
+        # Parameters that cannot be read fail the list only where a
+        # placeholder needs one; a list without placeholders is collected
+        # and the detail says what is wrong with them.
+        try:
+            params, params_problem = address_params(asset), ""
+        except AddressParamsError as e:
+            params, params_problem = {}, str(e)
         datapoints = {}
         for datapoint_id in [*from_type, *found, *own]:
             if datapoint_id in datapoints:
@@ -335,7 +468,13 @@ def resolve(asset, own_rows, types=None, type_datapoints=None, discovered=None):
             for layer in (from_type, found, own):
                 if datapoint_id in layer:
                     row = merge_datapoint(row, layer[datapoint_id])
-            row = fill_address_params(datapoint_id, row, params)
+            try:
+                row = fill_address_params(datapoint_id, row, params)
+            except ResolveError as e:
+                if params_problem:
+                    raise ResolveError(
+                        f"The address parameters cannot be read: {params_problem}.") from e
+                raise
             if datapoint_id in from_type:
                 source = SOURCE_TYPE
             elif datapoint_id in found:
@@ -352,4 +491,7 @@ def resolve(asset, own_rows, types=None, type_datapoints=None, discovered=None):
             }
     except ResolveError as e:
         return Resolution(None, str(e))
+    if params_problem:
+        note = f"The address parameters cannot be read: {params_problem}."
+        detail = f"{detail} {note}".strip() if detail else note
     return Resolution(datapoints, detail)

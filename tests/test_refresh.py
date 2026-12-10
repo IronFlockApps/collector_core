@@ -226,6 +226,35 @@ async def test_applying_rows_that_concern_this_gateway_refreshes_their_transform
     assert sorted(fake.refreshed) == ["asset_overview", "datapoint_overview"]
 
 
+async def test_rows_of_other_gateways_refresh_when_the_app_asks_for_it():
+    # A board that lists every gateway's connections and assets follows a
+    # save for an offline gateway through whichever gateway is online.
+    fake = _ModelIF(rows=_model())
+    c = _collector(fake, mapping={"connections": ["connection_overview"],
+                                  "asset_instances": ["asset_overview"],
+                                  "asset_datapoints": ["datapoint_overview"]},
+                   refresh_for_other_gateways=True)
+    await start(c)
+    await settle(c)
+    fake.refreshed.clear()
+    await fake.deliver("connections", connection("c2", tsp=iso(2), gateway_id=2))
+    await settle(c)
+    await fake.deliver("asset_instances", asset("a2", tsp=iso(2), connection_id="c2"))
+    await settle(c)
+    await fake.deliver("asset_datapoints", datapoint("a2", tsp=iso(2), unit="K"))
+    await settle(c)
+    assert sorted(fake.refreshed) == ["asset_overview", "connection_overview",
+                                      "datapoint_overview"]
+    # nothing is applied for the other gateway: no session, no reconcile
+    assert "a2" not in c._dp_followed
+    # a row seen before (the same tsp again) refreshes nothing
+    fake.refreshed.clear()
+    await fake.deliver("connections", connection("c2", tsp=iso(2), gateway_id=2))
+    await settle(c)
+    await stop(c)
+    assert fake.refreshed == []
+
+
 async def test_a_connection_moving_away_refreshes_its_transforms():
     fake = _ModelIF(rows=_model())
     c = _collector(fake, mapping={"connections": ["connection_overview"]})

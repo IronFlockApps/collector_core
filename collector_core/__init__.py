@@ -25,7 +25,12 @@ from collector_core.migration import (
     migrated_asset_id,
     migrated_connection_id,
 )
-from collector_core.resolver import DATAPOINT_COLUMNS
+from collector_core.resolver import (
+    DATAPOINT_COLUMNS,
+    AddressParamsError,
+    format_address_params,
+    parse_address_params,
+)
 
 __all__ = [
     "Collector",
@@ -40,6 +45,11 @@ __all__ = [
     # The datapoint columns the core defines, the same on the type, the asset
     # and the resolved level.
     "DATAPOINT_COLUMNS",
+    # An asset's address parameters in both forms (db=11, unit=3 as users
+    # type them, or a JSON object): the one parser every reader uses.
+    "parse_address_params",
+    "format_address_params",
+    "AddressParamsError",
     # The ids of the connection and the asset the migration makes from an old
     # asset (app, gateway_id, asset_name). Other apps compute them to join
     # readings from before the migration to an asset.

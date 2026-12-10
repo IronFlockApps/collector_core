@@ -10,7 +10,7 @@ cannot be filled fails the whole asset with a message.
 import json
 
 from collector_core import resolver
-from collector_core.resolver import DATAPOINT_COLUMNS, DISCOVERED_LIMIT
+from collector_core.resolver import DATAPOINT_COLUMNS, DISCOVERED_LIMIT, ResolveError
 
 TYPES = {"P200": {"asset_type_id": "P200", "name": "Packer P200"}}
 
@@ -237,3 +237,70 @@ def test_restored_discovered_rows_keep_their_literal_braces():
     assert [entry["datapoint_id"] for entry in restored] == ["t"]
     row = resolver.resolve({"asset_id": "a1"}, {}, discovered=restored).datapoints["t"]
     assert row["address"] == "a{b}" and row["protocol"] == {"path": "x}"} and row["name"] == "T"
+
+
+# ------------------------------------- address parameters as users type them
+
+
+def test_address_parameters_typed_as_text_fill_the_address():
+    types = type_rows(state={"address": "DB{db}.DBW0"}, power={
+        "address": "holding:3001", "protocol": {"slave_id": "{unit}"}})
+    for typed in ("db=11, unit=3", " DB = 11 ; unit=3 ", "db=11\nunit=3", '{"db": 11, "unit": 3}',
+                  {"db": 11, "unit": 3}):
+        result = resolve(packer(address_params=typed), type_datapoints=types)
+        assert result.detail == "", typed
+        assert result.datapoints["state"]["address"] == "DB11.DBW0", typed
+        assert result.datapoints["power"]["protocol"] == {"slave_id": "3"}, typed
+
+
+def test_the_text_form_reads_numbers_text_and_quotes():
+    parse = resolver.parse_address_params
+    assert parse("db=11, offset=2.5, line=Line 2, code=007, sign=-4") == {
+        "db": 11, "offset": 2.5, "line": "Line 2", "code": "007", "sign": -4}
+    assert parse('node="ns=2;s=Line, 1", tag=\'a "b"\'') == {
+        "node": "ns=2;s=Line, 1", "tag": 'a "b"'}
+    assert parse("name=it's") == {"name": "it's"}
+    for empty in (None, "", "  ", "{}", {}):
+        assert parse(empty) == {}, empty
+    # a JSON object keeps its names and values as they are, checked where
+    # a placeholder uses them, as before
+    assert parse('{"Db": [1]}') == {"Db": [1]}
+
+
+def test_text_that_is_no_address_parameters_is_refused_with_the_reason():
+    parse = resolver.parse_address_params
+    for text, says in [("db", "not a name=value pair"), ("=3", "not a name=value pair"),
+                       ("db=", "has no value"), ("db=1, DB=2", "given twice"),
+                       ("d-b=1", "no valid address parameter name"),
+                       ('x="abc', "not closed"), ("{db: 11}", "no JSON object"),
+                       (11, "neither text"), (["db"], "neither text")]:
+        try:
+            parse(text)
+        except resolver.AddressParamsError as e:
+            assert says in str(e), (text, str(e))
+            assert isinstance(e, ValueError) and isinstance(e, ResolveError)
+        else:
+            raise AssertionError(f"{text!r} was read")
+
+
+def test_the_text_form_reads_back_what_it_writes():
+    fmt, parse = resolver.format_address_params, resolver.parse_address_params
+    for params in ({"db": 11, "unit": 3}, {"offset": 2.5}, {"line": "Line 2"},
+                   {"node": "ns=2;s=A,B"}, {"code": "007"}, {"text": "11"}, {"q": 'say "hi"'},
+                   {"pad": " x "}, {}):
+        assert parse(fmt(params)) == params, params
+    assert fmt({"db": 11, "unit": 3}) == "db=11, unit=3"
+    assert fmt({"db": 11.0}) == "db=11"
+
+
+def test_unreadable_parameters_fail_only_an_asset_that_needs_one():
+    needs = type_rows(state={"address": "DB{db}.DBW0"})
+    result = resolve(packer(address_params="db 11"), type_datapoints=needs)
+    assert result.datapoints is None
+    assert result.detail.startswith("The address parameters cannot be read:")
+    assert "not a name=value pair" in result.detail
+    # a list without placeholders is collected, and the detail says why the
+    # parameters are of no use
+    plain = resolve(packer(address_params="db 11"), type_datapoints=type_rows(state={"address": "DB1.DBW0"}))
+    assert plain.datapoints["state"]["address"] == "DB1.DBW0"
+    assert plain.detail.startswith("The address parameters cannot be read:")

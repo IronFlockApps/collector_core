@@ -127,7 +127,10 @@ ironflock.run()
 
 Constructor arguments: `device_name`, `device_key`, `adapter`, `store_data`
 (default when `gateway_settings` sets none), `on_error`, `ports` (remote-access
-ports for the gateway's `url` column), `refresh_transforms`, `app_name`. An
+ports for the gateway's `url` column), `refresh_transforms`, `app_name`,
+`refresh_for_other_gateways` (default `False`: also refresh after a row of
+`connections`, `asset_instances` or `asset_datapoints` of another gateway,
+for a board that lists every gateway's rows). An
 adapter that writes a table of its own maps it in `refresh_transforms` and
 calls `collector.request_refresh(table)` after writing.
 

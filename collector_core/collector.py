@@ -335,6 +335,7 @@ class Collector:
         ports=None,
         refresh_transforms=None,
         app_name=None,
+        refresh_for_other_gateways=False,
     ):
         self.device_name = device_name
         self.device_key = device_key
@@ -391,6 +392,13 @@ class Collector:
         # before the ones that read it). Needs ironflock >= 1.11.0 for
         # refresh_transform; see request_refresh.
         self.refresh_transforms = refresh_transforms
+        # Whether a row of connections, asset_instances or asset_datapoints
+        # that concerns another gateway also refreshes the transforms over
+        # its table. A board that lists every gateway's connections or
+        # assets then follows a save for a gateway that is offline as soon
+        # as any gateway of the app is online. Off by default: each online
+        # gateway refreshes once per such row (coalesced, as every refresh).
+        self.refresh_for_other_gateways = bool(refresh_for_other_gateways)
         # Default when the gateway_settings row has no store_data value. With
         # store_data False, configuration is still read live from the
         # platform but collected data is not written to it.
@@ -977,8 +985,11 @@ class Collector:
         serves (the others are read when an asset becomes this gateway's).
 
         Requests a refresh of the transforms over ``table`` when the row
-        concerns this gateway. Returns whether it does, so the caller applies
-        the configuration again."""
+        concerns this gateway, or, with ``refresh_for_other_gateways``, when
+        it is a newer row of any gateway (a row of ``asset_datapoints`` of an
+        asset this gateway does not serve is not kept, and refreshes all the
+        same). Returns whether it concerns this gateway, so the caller
+        applies the configuration again."""
         if not isinstance(row, dict):
             return False
         key = tuple(row.get(column) for column in FOLLOWED_KEYS[table])
@@ -986,6 +997,8 @@ class Collector:
             return False
         key = key[0] if len(key) == 1 else key
         if table == "asset_datapoints" and key[0] not in self._dp_followed:
+            if self.refresh_for_other_gateways:
+                self.request_refresh(table)
             return False
         if not self._is_newer(table, key, row):
             return False
@@ -1014,7 +1027,7 @@ class Collector:
         else:
             self.asset_datapoints.setdefault(key[0], {})[key[1]] = row
             concerns = True
-        if concerns:
+        if concerns or self.refresh_for_other_gateways:
             self.request_refresh(table)
         return concerns
 
@@ -1653,7 +1666,11 @@ class Collector:
         for asset_id, asset in owned.items():
             target = self._discovery_target(asset_id)
             if target is not None:
-                wanted[asset_id] = (target[0], resolver.address_params(asset))
+                try:
+                    params = resolver.address_params(asset)
+                except resolver.AddressParamsError:
+                    params = {}
+                wanted[asset_id] = (target[0], params)
         for asset_id in list(self._discovery_keys):
             if asset_id not in wanted:
                 self._stop_discovery(asset_id)
@@ -2271,14 +2288,16 @@ class Collector:
         measurements, resolved_datapoints and asset_status, the registration)
         and after it applies a row that concerns this gateway from a followed
         table (gateway_settings, connections, asset_instances, asset_types,
-        asset_type_datapoints, asset_datapoints). An adapter calls it after
-        writing a table of its own.
+        asset_type_datapoints, asset_datapoints), with
+        ``refresh_for_other_gateways`` also a row of another gateway. An
+        adapter calls it after writing a table of its own.
 
         Returns at once; call it from the event loop. Requests coalesce: per
         table one refresh of its list runs and one more waits for the requests
         made meanwhile; per transform one refresh is in flight and one waits,
         and two refreshes of a transform are at least REFRESH_MIN_INTERVAL
-        seconds apart. A refresh refused with URI_REFRESH_IN_PROGRESS is
+        seconds apart. A refresh refused with URI_REFRESH_IN_PROGRESS (a
+        scheduled refresh, or another gateway's, holds the view) is
         retried once after REFRESH_RETRY_DELAY seconds; every other failure is
         printed, never raised. An SDK without refresh_transform refreshes
         nothing (printed once).
