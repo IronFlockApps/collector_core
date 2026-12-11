@@ -244,7 +244,7 @@ async def stop(c):
     if c._migration_retry is not None and not c._migration_retry.done():
         c._migration_retry.cancel()
         tasks.append(c._migration_retry)
-    for task in list(c._discovery_tasks.values()):
+    for task in list(c._discovery_tasks.values()) + list(c._discovery_requests.values()):
         task.cancel()
         tasks.append(task)
     if tasks:

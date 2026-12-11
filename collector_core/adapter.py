@@ -79,7 +79,10 @@ class DatapointsChanged(Exception):
     (``ProtocolAdapter.discover_datapoints``), waits for that (up to
     ``DISCOVERY_WAIT``) and opens a new session without backoff; no asset
     goes offline. Sessions must raise this only on an actually observed
-    change, never speculatively, or the task spins on reopening.
+    change, never speculatively, or the task spins on reopening. A session
+    that can keep collecting while the list grows (it needs no new
+    subscription) asks for ``Collector.request_discovery(asset_id)``
+    instead and stays open.
     """
 
 
@@ -334,8 +337,9 @@ class ProtocolAdapter(ABC):
         500 per asset and writes them. It does not write tables itself.
 
         The core calls it when the asset starts to run on a connection, when
-        the connection's row or the asset's ``address_params`` change, and
-        after a session raised ``DatapointsChanged``; never for a paused
+        the connection's row or the asset's ``address_params`` change, after
+        a session raised ``DatapointsChanged``, and when the adapter asked
+        for it with ``Collector.request_discovery``; never for a paused
         asset, and in demo mode only for an adapter that sets
         ``discovers_demo_connections`` (the ``connection`` row then says
         ``demo_mode: true``, and the adapter answers without a device). The discoveries of one connection run one

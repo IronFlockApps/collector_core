@@ -4,6 +4,31 @@ Releases of `ironflock-collector-core`. A release is a `vX.Y.Z` tag of this
 repository; collector apps pin a tag. Versions before 4.0.0 are described by
 their tags and commit messages only.
 
+## 5.3.0 (2026-12-11)
+
+A MINOR change: an adapter can have one asset discovered again while its
+session stays open. Nothing changes for an app that does not call it.
+
+### Added
+
+- `Collector.request_discovery(asset_id)`. Discovers one running asset
+  again in the background, under the connection's lock like every other
+  discovery, and applies the result with a reconcile pass, so the session's
+  assets provider returns the new list from its next call on; the
+  connection's task is not restarted. Returns at once, True when a
+  discovery is started or already asked for, False when there is nothing
+  to discover (the adapter does not discover; the asset is unknown,
+  deleted, paused, not on a running connection of this gateway, or in demo
+  mode and the adapter does not discover demo connections). Requests
+  coalesce: asked again before the adapter is asked, the asset is
+  discovered once; asked again while the adapter is being asked, once more
+  after it. Pausing, moving or deleting the asset cancels it. A failure
+  keeps the list found before and shows in `resolve_detail`; ask again to
+  retry. Never raises. Needed by the MQTT Collector, whose session ended
+  with `DatapointsChanged` - one reconnect, and in client mode with a
+  non-persistent session lost messages - for every window in which a new
+  topic appeared.
+
 ## 5.2.0 (2026-12-10)
 
 A MINOR change: address parameters can be written as users type them, and

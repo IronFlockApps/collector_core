@@ -437,7 +437,10 @@ class Collector:
         # the last discovery was started for (the connection row and the
         # address parameters), the running discovery tasks, the tasks waiting
         # to try again, and one lock per connection, so the discoveries of
-        # one connection run one after the other.
+        # one connection run one after the other. Discoveries an adapter asked
+        # for (request_discovery) run in tasks of their own, and an asset
+        # asked for again while its discovery already talks to the device is
+        # discovered once more after it.
         self._discovered: dict[str, list] = {}
         self._discovery_done: set = set()
         self._discovery_errors: dict[str, str] = {}
@@ -445,6 +448,8 @@ class Collector:
         self._discovery_tasks: dict[str, asyncio.Task] = {}
         self._discovery_waiting: set = set()
         self._discovery_locks: dict[str, asyncio.Lock] = {}
+        self._discovery_requests: dict[str, asyncio.Task] = {}
+        self._discovery_again: set = set()
         # (table, key) -> epoch seconds of the last write of a row the
         # gateway owns, for the keep-alive (REASSERT_AFTER).
         self._written_at: dict[tuple, float] = {}
@@ -1671,7 +1676,7 @@ class Collector:
                 except resolver.AddressParamsError:
                     params = {}
                 wanted[asset_id] = (target[0], params)
-        for asset_id in list(self._discovery_keys):
+        for asset_id in set(self._discovery_keys) | set(self._discovery_requests):
             if asset_id not in wanted:
                 self._stop_discovery(asset_id)
         for asset_id, key in wanted.items():
@@ -1698,17 +1703,20 @@ class Collector:
 
     def _stop_discovery(self, asset_id):
         self._discovery_keys.pop(asset_id, None)
-        task = self._discovery_tasks.pop(asset_id, None)
-        if task is not None:
-            task.cancel()
+        self._discovery_again.discard(asset_id)
+        for tasks in (self._discovery_tasks, self._discovery_requests):
+            task = tasks.pop(asset_id, None)
+            if task is not None:
+                task.cancel()
 
     def _has_task(self, connection_id):
         task = self.connection_tasks.get(connection_id)
         return task is not None and not task.done()
 
-    async def _discover(self, asset_id):
+    async def _discover(self, asset_id, on_start=None):
         """Ask the adapter for the asset's datapoints and keep what it found,
-        then apply the configuration again.
+        then apply the configuration again. ``on_start`` is called right
+        before the adapter is asked (under the connection's lock).
 
         A discovery that raises keeps the list found before; its text goes
         to ``resolve_detail`` and it is tried again when the connection's
@@ -1726,6 +1734,8 @@ class Collector:
                 if target is None:
                     return
                 connection, asset = target
+                if on_start is not None:
+                    on_start()
                 try:
                     found = await self.adapter.discover_datapoints(connection, asset)
                     if found is None:
@@ -1784,6 +1794,71 @@ class Collector:
         reconciler = self._reconciler
         if reconciler is not None and not reconciler.done():
             await asyncio.wait({reconciler}, timeout=DISCOVERY_WAIT)
+
+    def request_discovery(self, asset_id):
+        """Discover one running asset again while its session stays open.
+
+        For an adapter whose session finds datapoints the list does not hold
+        yet (a new topic, a new field): instead of ending the session with
+        DatapointsChanged, it asks for this and keeps collecting. The
+        discovery runs in the background like any other: under the
+        connection's lock, its result kept as the asset's discovered list and
+        applied by a pass of :meth:`reconcile`, so the resolved list - and
+        with it what the session's assets provider returns from its next
+        call on - holds what was found. A discovery that fails keeps the list
+        found before and says why in ``resolve_detail``; ask again to retry.
+
+        Returns at once, True when a discovery of the asset is started or
+        already asked for, False when there is nothing to discover: the
+        adapter does not discover, or the asset is unknown, deleted, not on a
+        connection of this gateway, paused, on a paused or deleted
+        connection, or in demo mode (unless the adapter discovers demo
+        connections). Requests coalesce: asked again before the adapter is
+        asked, the asset is discovered once; asked again while the adapter
+        is being asked, once more after that. Pausing, moving or deleting the
+        asset stops it. Call it from the event loop. Never raises.
+        """
+        try:
+            if not self._adapter_discovers() or self._discovery_target(asset_id) is None:
+                return False
+            running = self._discovery_requests.get(asset_id)
+            if running is not None and not running.done():
+                self._discovery_again.add(asset_id)
+                return True
+            self._discovery_again.discard(asset_id)
+            task = asyncio.ensure_future(self._requested_discovery(asset_id))
+            self._discovery_requests[asset_id] = task
+
+            def done(finished, asset_id=asset_id):
+                if self._discovery_requests.get(asset_id) is finished:
+                    del self._discovery_requests[asset_id]
+                    self._discovery_again.discard(asset_id)
+
+            task.add_done_callback(done)
+            return True
+        except Exception as e:
+            print(f"asset {asset_id}: the discovery asked for could not start: {e}")
+            return False
+
+    async def _requested_discovery(self, asset_id):
+        """The task of :meth:`request_discovery`: discover the asset, and
+        once more for every round of requests that came while the adapter
+        was being asked."""
+
+        def started():
+            # Requests up to here are answered by this discovery.
+            self._discovery_again.discard(asset_id)
+
+        while True:
+            try:
+                await self._discover(asset_id, on_start=started)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # pragma: no cover - _discover catches the adapter's errors
+                print(f"asset {asset_id}: the discovery asked for failed: {e}")
+                return
+            if asset_id not in self._discovery_again:
+                return
 
     # ------------------------------------------------------------------ status
 

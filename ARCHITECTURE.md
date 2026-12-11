@@ -398,8 +398,9 @@ asked and costs nothing.
   (first seen, resumed, moved here, its connection resumed or out of demo
   mode), when its connection row changes (which restarts the session; a
   rename alone does neither), when
-  its `address_params` change, and when a session raises
-  `DatapointsChanged`. Not for a paused asset, and not for a connection in
+  its `address_params` change, when a session raises
+  `DatapointsChanged`, and when the adapter asks for one asset with
+  `request_discovery` (next items but one). Not for a paused asset, and not for a connection in
   demo mode (there is no device) unless the adapter asks for it (next
   item); their last discovered list stays in use. A rename or another change
   of the asset row does not discover again.
@@ -437,6 +438,28 @@ asked and costs nothing.
   running asset of the connection again and waits for that and the pass
   that applies it (up to `DISCOVERY_WAIT`, 30 s) before it opens the new
   session, so the new session gets the new lists.
+- **Asked for while the session stays open.** A session that sees what its
+  asset's list does not hold yet (a new MQTT topic, a new field) but needs
+  no new subscription for it calls `collector.request_discovery(asset_id)`
+  (the adapter has the collector from `start_background` or keeps it
+  itself) instead of raising `DatapointsChanged`, and keeps collecting.
+  The call returns at once, never raises, and returns False when there is
+  nothing to discover: the adapter does not discover, or the asset is not
+  running on a connection of this gateway (unknown, deleted, paused, on a
+  paused or deleted connection) or is in demo mode and the adapter does not
+  discover demo connections. Otherwise the discovery runs as a background
+  task of its own, under the connection's lock like any other (so it runs
+  after a discovery the core started, and the core's rediscovery after
+  `DatapointsChanged` runs after it), and its result is applied by a
+  reconcile pass. The connection's task is not restarted: the next call of
+  the session's assets provider returns the new list. Requests coalesce:
+  asked again before the adapter is asked, the asset is discovered once;
+  asked again while the adapter is being asked, once more after that.
+  Pausing, moving or deleting the asset cancels it. A failure keeps the
+  list found before and says why in `resolve_detail`, as above; the
+  adapter asks again to retry, and the core retries it when the
+  connection's session next starts, as for any failed discovery. Added
+  after 5.2.0.
 
 ### asset_status
 

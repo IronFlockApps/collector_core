@@ -146,8 +146,12 @@ connection in demo mode, since there is no device. One that can answer
 without a device, from what its demo mode replays, sets
 `discovers_demo_connections = True` (since 5.1.0): the core then discovers
 demo connections too, and again whenever demo mode is switched on or off, so
-an asset gets the datapoints of its new source in the same save. See
-ARCHITECTURE.md, "Discovery".
+an asset gets the datapoints of its new source in the same save. A session
+that finds what its asset's list does not hold yet, and needs no new
+subscription for it, can have the asset discovered again without closing:
+`collector.request_discovery(asset_id)` returns at once, coalesces repeated
+requests and never raises; the next call of the session's assets provider
+returns the new list (unreleased). See ARCHITECTURE.md, "Discovery".
 
 When a board form creates a machine by saving one `connections` row, the
 core can write the asset on it (since 5.1.0). The adapter sets
