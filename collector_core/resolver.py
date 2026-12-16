@@ -21,6 +21,10 @@ A later source overrides an earlier one column by column; an empty column
 placeholders in ``address`` and in the top-level text values of ``protocol``
 are filled from the asset's ``address_params``.
 
+``collect`` says whether the datapoint is read. Only an explicit false leaves
+it out (``collects``); the resolved row always holds true or false, so a
+board can show it as a switch.
+
 Types are flat: a type holds its whole datapoint list and does not derive
 from another type.
 """
@@ -45,6 +49,7 @@ DATAPOINT_COLUMNS = (
     "demo_variance",
     "address",
     "protocol",
+    "collect",
 )
 
 # The datapoint columns that hold a JSON object and merge key by key.
@@ -98,6 +103,15 @@ def is_deleted(row):
 def _empty(value):
     """Whether a column says nothing: null, absent or blank text."""
     return value is None or (isinstance(value, str) and not value.strip())
+
+
+def collects(row):
+    """Null-safe collect switch: only an explicit false (or the text
+    "false") leaves a datapoint out of what the gateway reads."""
+    value = (row or {}).get("collect")
+    if isinstance(value, str):
+        return value.strip().lower() != "false"
+    return value is not False
 
 
 def json_object(value):
@@ -486,6 +500,7 @@ def resolve(asset, own_rows, types=None, type_datapoints=None, discovered=None):
                 "asset_id": asset_id,
                 "datapoint_id": datapoint_id,
                 **row,
+                "collect": collects(row),
                 "change_detection": bool(own_row.get("change_detection")),
                 "source": source,
             }

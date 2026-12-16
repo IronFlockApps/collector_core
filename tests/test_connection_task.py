@@ -337,3 +337,23 @@ async def test_a_changed_datapoint_row_is_a_new_change_detection_baseline():
     c._last_values.pop(("a1", "t"))  # what a new resolved row does
     await c._publish_asset(a1, {"t": 1})
     assert len(sent) == 2
+
+
+async def test_a_datapoint_that_is_not_collected_is_not_read_and_not_written():
+    c = collector()
+    a1 = asset("a1")
+    c.asset_instances["a1"] = a1
+    c.resolved["a1"] = {
+        "t": {"datapoint_id": "t", "name": "T", "unit": "C", "collect": True},
+        "p": {"datapoint_id": "p", "name": "P", "unit": "bar", "collect": False},
+    }
+    sent = []
+
+    async def send(table, payload):
+        sent.append(payload["data"])
+
+    c._send = send
+    assert await c._publish_asset(a1, {"t": 1, "p": 2})
+    assert list(sent[0]) == ["t"]
+    assert not await c._publish_asset(a1, {"p": 2})  # only a point it does not collect
+    assert len(sent) == 1

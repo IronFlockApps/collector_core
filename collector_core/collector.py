@@ -2006,15 +2006,19 @@ class Collector:
 
     def _assets_provider(self, connection_id):
         """Async callable handed to the session's stream: the running assets
-        of the connection that have datapoints, each as ``{"asset": row,
-        "datapoints": [resolved rows]}``, as they are at the call."""
+        of the connection that have datapoints to collect, each as
+        ``{"asset": row, "datapoints": [resolved rows]}``, as they are at the
+        call. A datapoint whose ``collect`` is false is left out."""
 
         async def provider():
             entries = []
             for asset_id, asset in self._running_assets(connection_id):
-                datapoints = self.resolved.get(asset_id)
+                datapoints = [
+                    row for row in (self.resolved.get(asset_id) or {}).values()
+                    if resolver.collects(row)
+                ]
                 if datapoints:
-                    entries.append({"asset": asset, "datapoints": list(datapoints.values())})
+                    entries.append({"asset": asset, "datapoints": datapoints})
             return entries
 
         return provider
@@ -2115,7 +2119,8 @@ class Collector:
 
         Iterates the raw map's keys (not the datapoint list) so push
         protocols can deliver partial batches without writing None entries
-        for absent datapoints. A datapoint with ``change_detection`` is
+        for absent datapoints. A datapoint that is not collected (its
+        ``collect`` is false) is dropped. A datapoint with ``change_detection`` is
         written only when its value differs from the last published value;
         when that empties the row, nothing is sent. Returns whether the
         reading held a datapoint of the asset (the device was reached)."""
@@ -2136,6 +2141,9 @@ class Collector:
         for datapoint_id, raw_value in raw.items():
             datapoint = datapoints.get(datapoint_id)
             if datapoint is None:
+                continue
+            if not resolver.collects(datapoint):
+                # Not collected: a push protocol may still deliver it.
                 continue
             reached = True
             entry = self.adapter.make_entry(asset, datapoint, raw_value)

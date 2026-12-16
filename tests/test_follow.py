@@ -425,3 +425,21 @@ async def test_a_refused_read_is_retried_and_reported_once(table, fast_sleep):
     await stop(c)
     warnings = [r for r in fake.reported if r[1] == "warn"]
     assert len(warnings) == 1 and "keeps trying" in warnings[0][2]
+
+
+async def test_the_session_gets_only_the_datapoints_to_collect():
+    fake = FakeIF(rows={
+        "connections": [connection("c1")],
+        "asset_instances": [asset("a1"), asset("a2")],
+        "asset_datapoints": [datapoint("a1", "t"), datapoint("a1", "p", collect=False),
+                             datapoint("a2", "t", collect=False)],
+    })
+    c = collector(fake)
+    await start(c)
+    await settle(c)
+    entries = await c._assets_provider("c1")()
+    assert [(e["asset"]["asset_id"], [dp["datapoint_id"] for dp in e["datapoints"]]) for e in entries] == [
+        ("a1", ["t"])]
+    written = {(row["asset_id"], row["datapoint_id"]): row["collect"] for row in fake.writes("resolved_datapoints")}
+    assert written == {("a1", "t"): True, ("a1", "p"): False, ("a2", "t"): False}
+    await stop(c)

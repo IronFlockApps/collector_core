@@ -1024,7 +1024,7 @@ def test_every_datapoint_row_of_an_asset_has_the_same_columns():
     mapping = {"datapoints": [
         {"datapoint_id": "t", "name": "T", "unit": "C", "data_type": "REAL", "scale": 0.1,
          "semantic": "temperature", "values": {"0": "off"}, "description": "d", "demo_value": 1,
-         "demo_variance": 2, "address": "DB1.DBD0", "protocol": {"a": 1}, "change_detection": True},
+         "demo_variance": 2, "address": "DB1.DBD0", "protocol": {"a": 1}, "collect": True, "change_detection": True},
         {"datapoint_id": "p"},
     ]}
     switches = {"rpm": {"change_detection": True}}
@@ -1033,7 +1033,7 @@ def test_every_datapoint_row_of_an_asset_has_the_same_columns():
     columns = [list(row) for row in plan.datapoints]
     assert columns[0] == columns[1] == columns[2] == [
         "asset_id", "datapoint_id", "name", "unit", "data_type", "scale", "semantic", "values",
-        "description", "demo_value", "demo_variance", "address", "protocol", "change_detection",
+        "description", "demo_value", "demo_variance", "address", "protocol", "collect", "change_detection",
         "configured_by", "deleted"]
     assert None not in plan.datapoints[0].values()
     _, aid = ids()

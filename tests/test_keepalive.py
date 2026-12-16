@@ -19,7 +19,7 @@ def _old(days):
 
 def _resolved(dp, tsp):
     return {"asset_id": "a1", "datapoint_id": dp, "gateway_id": 1, "connection_id": "c1",
-            "name": dp, "unit": "C", "source": "asset", "change_detection": False,
+            "name": dp, "unit": "C", "source": "asset", "change_detection": False, "collect": True,
             "deleted": False, "tsp": tsp, "latest_flag": True, "authid": "1", "device_key": 1}
 
 
@@ -129,3 +129,17 @@ def test_the_threshold_stays_far_below_the_template_retention():
     # months; a row must be rewritten long before that even if a pass is
     # missed.
     assert core.REASSERT_AFTER + 2 * core.REASSERT_INTERVAL < 30 * 24 * 3600
+
+
+async def test_a_resolved_row_from_before_collect_is_written_once_with_it():
+    old = _resolved("t", _old(1).isoformat())
+    del old["collect"]
+    fake = FakeIF(rows=_model(resolved=[old]))
+    c = collector(fake)
+    await c.load_own_rows()
+    await c.follow_asset_model()
+    c._ready = True
+    await c.reconcile()
+    await stop(c)
+    (row,) = fake.writes("resolved_datapoints")
+    assert row["collect"] is True

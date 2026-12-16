@@ -241,7 +241,7 @@ data:
       description: >-
         A table of v3, kept unchanged because IronFlock cannot change a table's entity key. It held the users'
         per-datapoint switches. Nothing writes it on gateways that run collector_core 4.0; asset_datapoints
-        replaces it (there is no per-datapoint enabled switch any more). The migration of 4.0 reads a gateway's
+        replaces it (its collect column is the switch; the migration does not carry enabled over). The migration of 4.0 reads a gateway's
         rows when the gateway starts, to carry over change_detection and the demo values; a gateway still on v3
         keeps using the table until it updates.
       chunkTimeInterval: 1 month
@@ -520,6 +520,12 @@ data:
             a Modbus register's word_order). An asset's own row merges into the type's per key. Text values may contain {name}
             address parameters.
           dataType: json
+        - id: collect
+          name: Collect
+          description: >-
+            Whether the datapoint is read on the assets of the type. Only false leaves it out; missing/null means
+            collected. An asset's own row overrides it.
+          dataType: boolean
         - id: configured_by
           name: Configured By
           description: >-
@@ -742,6 +748,12 @@ data:
             Modbus register's word_order); merged per key over the type's. Text values may contain {name} address
             parameters.
           dataType: json
+        - id: collect
+          name: Collect
+          description: >-
+            Whether the datapoint is read on this asset: true collects it, false leaves it out; missing/null means
+            as the type or the discovered datapoint says (the app may discover a datapoint as not collected).
+          dataType: boolean
         - id: change_detection
           name: Change Detection
           description: >-
@@ -855,6 +867,12 @@ data:
             The protocol's further keys for this datapoint, as a JSON object (the app defines them, for example a
             Modbus register's word_order), merged and with the asset's address parameters filled in.
           dataType: json
+        - id: collect
+          name: Collect
+          description: >-
+            Whether the gateway reads the datapoint, resolved from the type, discovery and the asset's own row:
+            always true or false.
+          dataType: boolean
         - id: change_detection
           name: Change Detection
           description: >-

@@ -304,3 +304,33 @@ def test_unreadable_parameters_fail_only_an_asset_that_needs_one():
     plain = resolve(packer(address_params="db 11"), type_datapoints=type_rows(state={"address": "DB1.DBW0"}))
     assert plain.datapoints["state"]["address"] == "DB1.DBW0"
     assert plain.detail.startswith("The address parameters cannot be read:")
+
+
+# ---------------------------------------------------------------- collect
+
+
+def test_collect_is_true_unless_a_source_says_false():
+    result = resolve(packer(), type_datapoints=type_rows(state={"name": "State"}))
+    assert result.datapoints["state"]["collect"] is True
+
+
+def test_collect_merges_like_the_other_columns_and_false_wins_over_true():
+    types = type_rows(
+        state={"name": "State", "collect": False},
+        speed={"name": "Speed"},
+        glue={"name": "Glue", "collect": False},
+    )
+    discovered = [{"datapoint_id": "speed", "collect": False}, {"datapoint_id": "door", "collect": False}]
+    rows = own(glue={"collect": True}, door={"collect": None}, extra={"address": "X", "collect": "false"})
+    got = resolve(packer(), rows, types, discovered).datapoints
+    assert got["state"]["collect"] is False  # the type's default
+    assert got["speed"]["collect"] is False  # discovery over the type
+    assert got["glue"]["collect"] is True  # the asset's own row over the type
+    assert got["door"]["collect"] is False  # null: as discovery says
+    assert got["extra"]["collect"] is False  # text "false"
+
+
+def test_collects_is_null_safe():
+    assert resolver.collects({}) and resolver.collects({"collect": None})
+    assert resolver.collects({"collect": True}) and resolver.collects({"collect": ""})
+    assert not resolver.collects({"collect": False}) and not resolver.collects({"collect": " False "})

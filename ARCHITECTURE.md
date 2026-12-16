@@ -66,7 +66,7 @@ its parts; an asset type says what a kind of machine has.
 
 The datapoint columns are the same on all three levels: name, unit,
 data_type, scale, semantic, values (json), description, demo_value,
-demo_variance, address, protocol (json) (`collector_core.DATAPOINT_COLUMNS`).
+demo_variance, address, protocol (json), collect (`collector_core.DATAPOINT_COLUMNS`).
 Apps add their driver, endpoint and security columns to `connections` and
 nothing to the datapoint tables: what a protocol needs per datapoint beyond
 `address` goes into `protocol`.
@@ -90,9 +90,16 @@ nothing to the datapoint tables: what a protocol needs per datapoint beyond
   records the preset and the version it was copied from in the same two
   columns, and a newer version of the preset does not change it. The core
   reads neither column: a type resolves the same way whatever its origin.
-- **No switch per datapoint.** A connection and an asset can be paused
-  (`enabled`); a single datapoint cannot. v3's `datapoint_settings.enabled`
-  has no successor.
+- **The switch per datapoint is `collect`.** A connection and an asset are
+  paused with `enabled`; a datapoint is left out with `collect: false`. Like
+  `enabled` it is null-safe: only an explicit false leaves the datapoint out.
+  It merges like the other datapoint columns, so a type can list a datapoint
+  as not collected, an adapter can discover one that way (a device that
+  collects only the points users select) and the asset's own row decides
+  last. The resolved row always holds true or false. The session is not
+  given a datapoint that is not collected, and a value a push protocol
+  delivers for one is dropped. v3's `datapoint_settings.enabled` meant the
+  same; the migration does not carry it over (see below).
 - **Who a gateway serves.** A gateway follows the connections that name it in
   `gateway_id` and the assets on those connections. An asset has no
   `gateway_id` of its own; an asset without a connection belongs to no
@@ -327,6 +334,8 @@ returns the rows (`asset_id`, `datapoint_id`, the datapoint columns,
   "as the earlier one says". `values` and `protocol` merge key by key, later
   keys winning, whether they come as objects or as JSON text.
   `change_detection` comes only from the asset's own row.
+- **collect** is true unless the merged rows say false; the resolved row
+  holds true or false, never null.
 - **source** is `type` when the type has the datapoint, else `discovered`
   when discovery found it, else `asset`.
 - **The type.** The asset's type gives its rows; no other type does. An asset
@@ -640,10 +649,10 @@ Every row carries `configured_by: "migration"` and `deleted: false`.
 - **Switches.** The old switch row of a datapoint is merged onto its row:
   `change_detection`, and `demo_value` and `demo_variance` where the switch
   row sets them (they override the spec's).
-- **No switch per datapoint.** The old `enabled` of a datapoint is not
-  carried over. A datapoint that was switched off is migrated like any other
-  and is collected from then on (decision C3). A user who does not want it
-  deletes it from the asset.
+- **The old `enabled` is not carried over by the core.** A datapoint that
+  was switched off is migrated like any other and is collected from then on
+  (decision C3), unless the app's hook returns it with `collect: false`. A
+  user who does not want it switches it off (`collect: false`).
 - **Switches of discovered datapoints.** A switch row of a datapoint the hook
   did not return becomes a row with the switch columns alone, when it sets
   one (`change_detection` true, a demo column). Only for an adapter that
@@ -838,7 +847,8 @@ collector = Collector(device_name=DEVICE_NAME, device_key=DEVICE_KEY,
 
 `assets`, as `read_values` and the provider of `stream` give it, is a list of
 `{"asset": <asset_instances row>, "datapoints": [<resolved rows>]}`, one entry
-per running asset of the connection that has at least one datapoint. A
+per running asset of the connection that has at least one datapoint to
+collect; a datapoint whose `collect` is false is not in the list. A
 session may combine the reads of all of them (one request plan for a whole
 bus). A connection has a task only while at least one such asset exists.
 

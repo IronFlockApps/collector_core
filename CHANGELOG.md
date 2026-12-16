@@ -4,6 +4,32 @@ Releases of `ironflock-collector-core`. A release is a `vX.Y.Z` tag of this
 repository; collector apps pin a tag. Versions before 4.0.0 are described by
 their tags and commit messages only.
 
+## 5.4.0 (2026-12-16)
+
+A MINOR change: a switch per datapoint, `collect`. An app that does not
+write it collects as on 5.3.0.
+
+### Added
+
+- The datapoint column `collect` (boolean) on `asset_type_datapoints`,
+  `asset_datapoints` and `resolved_datapoints`, and in `DATAPOINT_COLUMNS`.
+  Only an explicit false leaves a datapoint out: the session's assets
+  provider does not hand it over, and a value a push protocol delivers for
+  it is not written. It merges like the other datapoint columns (type, then
+  discovered, then the asset's own row), so an adapter can discover a
+  datapoint as not collected and a user's row switches it on. The resolved
+  row always holds true or false, so a board can show it as a switch.
+- `resolver.collects(row)`: the null-safe reading of the column.
+
+### Upgrading
+
+- Copy the three `collect` columns into the app's `data-template.yml`
+  before re-pinning: the gateway writes `collect` into `resolved_datapoints`.
+- Every resolved row gains the column, so each is written once after the
+  update.
+- The migration does not carry v3's `enabled` over (decision C3 stands); an
+  app's `migrate_asset` hook may return a datapoint with `collect: false`.
+
 ## 5.3.0 (2026-12-11)
 
 A MINOR change: an adapter can have one asset discovered again while its
